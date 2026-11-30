@@ -65,11 +65,14 @@ class LiveVisionPipelineTests(unittest.TestCase):
 
         self.assertIn("-rtsp_transport", command)
         self.assertIn("low_delay", command)
-        self.assertEqual(command[command.index("-analyzeduration") + 1], "1000000")
-        self.assertEqual(command[command.index("-probesize") + 1], "1048576")
-        self.assertEqual(command[command.index("-max_delay") + 1], "500000")
+        self.assertEqual(command[command.index("-fflags") + 1], "nobuffer")
+        self.assertEqual(command[command.index("-analyzeduration") + 1], "0")
+        self.assertEqual(command[command.index("-probesize") + 1], "32768")
+        self.assertEqual(command[command.index("-reorder_queue_size") + 1], "0")
+        self.assertEqual(command[command.index("-max_delay") + 1], "0")
         self.assertEqual(command[command.index("-flush_packets") + 1], "1")
         self.assertEqual(command[command.index("-c:v") + 1], "copy")
+        self.assertEqual(command[command.index("-write_prft") + 1], "wallclock")
         self.assertIn(
             "frag_every_frame+empty_moov+default_base_moof",
             command,

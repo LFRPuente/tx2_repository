@@ -469,14 +469,18 @@ def build_live_stream_command(
             (
                 "-rtsp_transport",
                 "tcp",
+                "-fflags",
+                "nobuffer",
                 "-flags",
                 "low_delay",
                 "-analyzeduration",
-                "1000000",
+                "0",
                 "-probesize",
-                "1048576",
+                "32768",
+                "-reorder_queue_size",
+                "0",
                 "-max_delay",
-                "500000",
+                "0",
             )
         )
     else:
@@ -492,6 +496,8 @@ def build_live_stream_command(
             "-dn",
             "-c:v",
             "copy",
+            "-write_prft",
+            "wallclock",
             "-movflags",
             "frag_every_frame+empty_moov+default_base_moof",
             "-avoid_negative_ts",

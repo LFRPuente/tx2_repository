@@ -350,7 +350,9 @@ The Live MVP provides a light interface with the live camera view and
 measurement diagram. It requests the AXIS stream at its configured
 `2880x2160` resolution. The browser receives a separate 30 FPS fragmented MP4
 whose H.264 packets are copied without decoding or re-encoding. Edge consumes
-the fragments through Media Source Extensions and can decode H.264 on the GPU.
+the fragments through Media Source Extensions. Browser GPU decoding requires a
+Windows graphics adapter; CUDA availability in the backend does not establish
+that the browser can use the L40S.
 The camera reader requests the same fixed 30 FPS profile, then NVDEC selects 10
 FPS for the PLC inference buffer. The browser stream therefore does not double
 YOLO/Sobel work or JPEG encoding. Batched fragment appends, playback-rate
@@ -362,6 +364,10 @@ The player catches up gradually at up to `1.25x` instead of seeking over visible
 frames, and trims media older than 15 seconds to bound long-running sessions.
 The 30 FPS presentation path remains independent of the 10 FPS PLC measurement
 and recording path.
+The H.264 copy path disables RTSP demux buffering and exports standard MP4
+producer-reference (`prft`) timestamps. FFmpeg uses the camera's RTCP/NTP time
+when available and can fall back to its own clock before the first sender
+report. This metadata supports timing diagnostics without re-encoding video.
 The one-second health poll also uses a compact processor summary instead of
 resending piece and Sobel evidence already supplied by the analysis endpoint.
 YOLO runs through TensorRT on the L40S and processed clips are written through
@@ -493,6 +499,60 @@ the app read the signal. The camera reader also experienced a restart after
 3.5 seconds without a frame. Correct OPC event reception does not prove camera
 exposure or physical-cut synchronization; transport and decoding still need
 separate observation.
+
+### PLC and video synchronization diagnostics
+
+The browser's buffered duration alone does not measure camera-to-display age.
+`tools/validate_plc_video_sync.py` reads MP4 producer references, observes actual
+presented frames through `requestVideoFrameCallback`, and records the visible
+frame at each green PLC indicator. It also reports browser GPU capabilities.
+Playwright and an installed Microsoft Edge browser are needed in the diagnostic
+environment; the production runtime does not import Playwright.
+
+```powershell
+python tools\validate_plc_video_sync.py --url http://10.14.6.84:8767 --seconds 180 --signals 3
+```
+
+Reports and screenshots are written under `outputs/diagnostics/`. A report with
+no new matched PLC events does not establish synchronization. Producer time is
+not an independent measurement of sensor exposure or the physical cutting
+instant. The saved measurement frame currently carries application receive time.
+
+A 2026-11-30 local browser test observed a green indicator 108 ms after the app
+read a new PLC signal while the displayed camera frame was 2.4 seconds older
+than the signal. The test browser used Microsoft Basic Render Driver with
+software video decoding on a two-logical-processor RDP host. The L40S was in TCC
+mode. Faster RTSP copy settings reduced median packet age in a separate probe
+from 318 ms to 245 ms, but did not resolve browser presentation latency. Tested
+aggressive seeking and smaller append batches did not help that software
+renderer and were removed. Zero-delay synchronization is not verified.
+
+The read-only Windows check is:
+
+```powershell
+.\tools\configure_live_browser_gpu.ps1
+```
+
+Applying WDDM and the RDP hardware-adapter policy requires an administrator and
+an approved maintenance window. NVIDIA's driver-mode command can restart the
+driver and interrupt CUDA workloads; the script never restarts Windows itself.
+It creates a JSON backup and supports `-RestoreFrom` for the previous settings.
+After administrator approval, the maintenance commands are:
+
+```powershell
+.\tools\configure_live_browser_gpu.ps1 -Apply -MaintenanceWindow
+# After the required Windows/RDP restart, verify edge://gpu and repeat real cuts.
+# To restore during maintenance:
+.\tools\configure_live_browser_gpu.ps1 -Apply -MaintenanceWindow -RestoreFrom <backup.json>
+```
+
+The required settings and restrictions are described by
+[NVIDIA driver-model documentation](https://docs.nvidia.com/deploy/nvidia-smi/index.html)
+and Microsoft's
+[RDP hardware-adapter policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-admx-terminalserver#ts-dx-use-full-hwgpu).
+The current agent session is not elevated; no GPU driver mode or RDP policy was
+changed during these diagnostics. TensorRT/NVDEC on the server and browser
+hardware decoding must both be checked again after a driver-mode change.
 
 The selected database is the History system of record. Each PLC signal creates an
 idempotent event, snapshots the active model/homography/calibration hashes,
