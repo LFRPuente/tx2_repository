@@ -1,4 +1,5 @@
 asyncua
+av>=19.0.2,<20
 flask
 imageio-ffmpeg
 matplotlib

@@ -1,0 +1,174 @@
+"""Observe actual browser frame presentation, source age and fresh PLC events."""
+
+import argparse
+import json
+import statistics
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default="http://10.14.6.84:8767")
+    parser.add_argument("--transport", choices=("webrtc", "mp4"), default="webrtc")
+    parser.add_argument("--seconds", type=float, default=60)
+    args = parser.parse_args()
+    try:
+        from playwright.sync_api import sync_playwright
+    except ModuleNotFoundError:
+        sys.path.insert(0, str(ROOT / "outputs/diagnostics/browser_probe_deps"))
+        from playwright.sync_api import sync_playwright
+    report = {
+        "transport": args.transport,
+        "started_utc": datetime.now(UTC).isoformat(),
+        "errors": [],
+        "samples": [],
+        "plc_events": [],
+    }
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            channel="msedge",
+            headless=True,
+            args=["--autoplay-policy=no-user-gesture-required"],
+        )
+        try:
+            report["gpu"] = (
+                browser.new_browser_cdp_session()
+                .send("SystemInfo.getInfo")["gpu"]
+                .get("featureStatus")
+            )
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.on("pageerror", lambda error: report["errors"].append(str(error)))
+            page.add_init_script("""document.addEventListener('DOMContentLoaded', () => {
+                window.probeFrames = []; window.probeGreen = [];
+                const video = document.getElementById('live-video');
+                const frame = (now, m) => {
+                    window.probeFrames.push({now: Date.now(), mediaTime:m.mediaTime,
+                        captureTime:m.captureTime, sourceUtcMs:video.dataset.sourceUtcMs || null,
+                        presentedFrames:m.presentedFrames});
+                    if(window.probeFrames.length>1500) window.probeFrames.shift();
+                    video.requestVideoFrameCallback(frame);
+                }; video.requestVideoFrameCallback(frame);
+                let green=false;
+                const stage=document.getElementById('original-stage');
+                new MutationObserver(() => {
+                    const next=stage.classList.contains('measurement-taken');
+                    if(next&&!green) window.probeGreen.push({now:Date.now(),
+                        key:lastPlcTriggerKey, frame:window.probeFrames.at(-1)});
+                    green=next;
+                }).observe(stage,{attributes:true,attributeFilter:['class']});
+            });""")
+            page.goto(
+                args.url + "/?transport=" + args.transport,
+                wait_until="domcontentloaded",
+                timeout=20000,
+            )
+            started = time.monotonic()
+            baseline = None
+            keys = set()
+            while time.monotonic() - started < args.seconds:
+                page.wait_for_timeout(2000)
+                sample = page.evaluate("""() => {const v=document.getElementById('live-video');
+                    return {now:Date.now(),transport:v.dataset.transport,currentTime:v.currentTime,
+                        frames:v.getVideoPlaybackQuality().totalVideoFrames,
+                        dropped:v.getVideoPlaybackQuality().droppedVideoFrames,
+                        callbacks:window.probeFrames.length,sourceAgeMs:v.dataset.sourceAgeMs,
+                        webRtcError:v.dataset.webRtcError||'',streamError:v.dataset.streamError||''};}""")
+                report["samples"].append(sample)
+                with urlopen(
+                    args.url + "/api/live/status?summary=1", timeout=5
+                ) as response:
+                    status = json.load(response)
+                event = status["plc"].get("last_trigger") or {}
+                key = event.get("event_key")
+                if baseline is None:
+                    baseline = key
+                if key and key != baseline and key not in keys:
+                    keys.add(key)
+                    report["plc_events"].append(event)
+                if len(report["samples"]) % 10 == 0:
+                    print(
+                        json.dumps(
+                            {"progress": round(time.monotonic() - started), **sample}
+                        ),
+                        flush=True,
+                    )
+            report["frames"] = page.evaluate("window.probeFrames")
+            report["rtp_stats"] = page.evaluate("""async () => {
+                if (!webRtcPlayer?.peer) return null;
+                const stats=await webRtcPlayer.peer.getStats();
+                const receiver=webRtcPlayer.peer.getReceivers()[0];
+                return {inbound:[...stats.values()].filter(s=>s.type==='inbound-rtp'),
+                    syncSources:receiver.getSynchronizationSources()};
+            }""")
+            report["green_events"] = page.evaluate("window.probeGreen")
+            destination = ROOT / "outputs/diagnostics"
+            destination.mkdir(parents=True, exist_ok=True)
+            page.screenshot(
+                path=str(destination / f"{args.transport}_source_time_desktop.png")
+            )
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.wait_for_timeout(1000)
+            page.screenshot(
+                path=str(destination / f"{args.transport}_source_time_mobile.png"),
+                full_page=True,
+            )
+            report["frontend_clock_guard"] = page.evaluate("""() => {
+                const video=document.getElementById('live-video');
+                const stage=document.getElementById('original-stage');
+                const target=Date.now();
+                video.dataset.transport='webrtc';
+                videoSourceUtcMs=null;
+                updatePlcSignal({connected:true,signal_recent:true,last_trigger:{
+                    event_key:'browser-only-diagnostic',
+                    event_source_timestamp:new Date(target).toISOString()}});
+                const noClock=!stage.classList.contains('measurement-taken');
+                videoSourceUtcMs=target-200; updateMeasurementHighlight();
+                const earlier=!stage.classList.contains('measurement-taken');
+                videoSourceUtcMs=target-20; updateMeasurementHighlight();
+                const matched=stage.classList.contains('measurement-taken');
+                videoSourceUtcMs=target+2000; updateMeasurementHighlight();
+                const later=!stage.classList.contains('measurement-taken');
+                return {kind:'browser_only_no_plc_write',noClock,earlier,matched,later};
+            }""")
+        finally:
+            browser.close()
+    frames = [
+        f for f in report["frames"] if f["now"] > report["samples"][0]["now"] + 5000
+    ]
+    if len(frames) > 1:
+        duration = (frames[-1]["now"] - frames[0]["now"]) / 1000
+        report["presented_callback_fps"] = (len(frames) - 1) / duration
+        ages = [
+            f["now"] - float(f["sourceUtcMs"]) for f in frames if f.get("sourceUtcMs")
+        ]
+        report["source_age_ms_median"] = statistics.median(ages) if ages else None
+        report["source_age_ms_max"] = max(ages) if ages else None
+    output = (
+        ROOT
+        / "outputs/diagnostics"
+        / f"live_{args.transport}_{datetime.now(UTC):%Y%m%d_%H%M%S}.json"
+    )
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(
+        json.dumps(
+            {
+                "report": str(output),
+                **{
+                    key: value
+                    for key, value in report.items()
+                    if key not in ("frames", "samples", "gpu")
+                },
+            }
+        ),
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

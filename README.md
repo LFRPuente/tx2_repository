@@ -148,6 +148,8 @@ Automatic and operator-entered values remain separate for every piece.
 
 ## Python Setup
 
+The source-timed camera capture requires Python 3.12 or newer and PyAV 19.
+
 ```powershell
 py -m pip install -r requirements.txt
 ```
@@ -526,6 +528,65 @@ mode. Faster RTSP copy settings reduced median packet age in a separate probe
 from 318 ms to 245 ms, but did not resolve browser presentation latency. Tested
 aggressive seeking and smaller append batches did not help that software
 renderer and were removed. Zero-delay synchronization is not verified.
+
+Snapshot-only RTSP capture now uses PyAV/NVDEC with packet producer references
+from camera RTCP sender reports. Compressed H264 access units and their GOP
+references are retained until a PLC event. NVDEC decodes those references on
+demand and only the selected frame is downloaded for measurement. A private CUDA context
+(`primary_ctx=0`) avoids conflicting with the active TensorRT primary context.
+The recorder waits for the camera source timeline to cross the PLC OPC sample
+timestamp, then selects the last frame at or before that timestamp. Receipt time
+is no longer used as a substitute for camera source time in this mode.
+
+The default source-time tolerance is 100 ms, with a maximum 3-second wait for
+delivery, not a 3-second measurement offset. Missing timestamps, bad/stale OPC
+samples, clock discontinuities, timeouts and gaps outside tolerance produce a
+`synchronization_rejected` History event with no image or piece measurements.
+The sidecar `measurement_sync` records the camera UTC, OPC sample UTC, receive
+UTC, measured offset and tolerance. History displays this evidence; existing
+records without it remain `Not verified`. No old event or calibration is rewritten.
+`source_time_matched` bounds timestamps, not sensor exposure against the physical
+cut: `physical_cut_verified` remains false until an independent line test is done.
+There is no claim of zero physical latency or zero clock uncertainty.
+
+The optional shared WebRTC relay preserves camera absolute timestamps and
+forwards H264 without per-viewer YOLO, decoding or re-encoding. Python owns relay
+lifecycle and proxies WHEP signaling on the existing app port. Install the pinned,
+checksum-verified relay with `python tools/install_live_gateway.py`; enable it
+with `--live-webrtc`. Compare `/?transport=webrtc` against `/?transport=mp4` with
+`python tools/validate_live_transports.py --transport webrtc --seconds 60`.
+The normal Live remains MP4 until the experimental path is verified faster.
+When capture and Live use the same camera URL, both share the relay's single
+upstream connection. No idle frame decoding or vision inference is required.
+WebRTC uses port 8189 UDP/TCP in addition to HTTP signaling; remote intranet/VPN
+access to that media port still requires firewall approval/testing. Its signaling
+and RTSP listeners bind only to localhost. Camera credentials are passed in the
+relay environment, not written into the configuration or browser responses.
+See [MediaMTX absolute timestamps](https://mediamtx.org/docs/features/absolute-timestamps).
+
+The WebRTC green perimeter follows the displayed frame's source clock, not the
+arrival time of the JSON PLC notification. Without a usable video source clock,
+the perimeter is not presented as synchronized. The PLC text still reports the
+actual event immediately. The video is never replaced with the History image.
+Use `tools/restart_live_mvp.ps1` for maintenance: it also stops verified app-owned
+Python/relay descendants that Task Scheduler can leave alive after stopping the
+PowerShell launcher. Database backups and configuration hashes are retained
+under `outputs/diagnostics/source_sync_backup_*`.
+
+On 2026-11-30, three real-camera/TensorRT diagnostics with simulated targets
+matched source times by -19.333, -29.900 and -6.226 ms. Frame spacing was about
+33.333 ms, with a maximum observed gap near 50 ms. These tests did not write to
+the PLC or the production History. They are not a validation of physical cuts;
+the operator confirmed the line was stopped. In the initial RDP browser tests,
+WebRTC was slower than MP4 and exposed neither `captureTime` nor
+`estimatedPlayoutTimestamp`; source-timed green marking is unavailable in that
+browser configuration. Do not claim it is fixed from transport negotiation alone.
+The same three-target diagnostic through the deployed local RTSP relay matched
+by -14.339, -32.150 and -3.571 ms, including hardware decoding, model inference
+and image saving in an isolated temporary History. The default MP4 presentation
+also leaves the perimeter unmarked because it does not expose a verified source
+clock to the player. The receipt-time PLC text remains active; this is a known
+presentation limitation, not a claim that the video and PLC are synchronized.
 
 The read-only Windows check is:
 

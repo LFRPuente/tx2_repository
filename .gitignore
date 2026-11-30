@@ -11,6 +11,8 @@ env/
 .env.*
 !.env.example
 pgpass.conf
+auto.key
+auto.crt
 .vscode/
 .uv-cache-check/
 

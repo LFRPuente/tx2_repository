@@ -2,7 +2,6 @@ const byId = (id) => document.getElementById(id);
 
 let lastPlcTriggerKey = null;
 let plcSignalHighlightUntil = 0;
-let measurementHighlightUntil = 0;
 let analysisRequestInFlight = false;
 let statusRequestInFlight = false;
 let lastDiagramFrameIndex = null;
@@ -15,6 +14,10 @@ let liveStreamGeneration = 0;
 let liveStreamAbortController = null;
 let liveMediaSource = null;
 let liveObjectUrl = "";
+let webRtcPlayer = null;
+let webRtcFailed = false;
+let videoSourceUtcMs = null;
+const videoPlcEvents = [];
 const liveClientId = window.crypto?.randomUUID?.()
   || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
@@ -133,10 +136,17 @@ function plcTriggerKey(plc, trigger) {
 }
 
 function updateMeasurementHighlight() {
-  byId("original-stage").classList.toggle(
-    "measurement-taken",
-    Date.now() < measurementHighlightUntil,
-  );
+  if (liveVideo?.dataset.transport === "webrtc") {
+    const matched = Number.isFinite(videoSourceUtcMs)
+      && Date.now() - videoSourceUtcMs <= 3000 && videoPlcEvents.some(
+      (event) => videoSourceUtcMs >= event.utcMs - 100
+        && videoSourceUtcMs <= event.utcMs + MEASUREMENT_HIGHLIGHT_MS,
+    );
+    byId("original-stage").classList.toggle("measurement-taken", matched);
+    return;
+  }
+  // Receipt-time notifications must not color a video with an unknown source clock.
+  byId("original-stage").classList.remove("measurement-taken");
 }
 
 function updatePlcSignal(plc) {
@@ -146,13 +156,11 @@ function updatePlcSignal(plc) {
 
   if (!plc.connected) {
     plcSignalHighlightUntil = 0;
-    measurementHighlightUntil = 0;
     signal.className = "plc-signal offline";
     text.textContent = "PLC disconnected";
     signal.title = "";
   } else if (!trigger) {
     plcSignalHighlightUntil = 0;
-    measurementHighlightUntil = 0;
     signal.className = "plc-signal";
     text.textContent = "Waiting for PLC signal";
     signal.title = "";
@@ -165,8 +173,11 @@ function updatePlcSignal(plc) {
     if (receivedNow) {
       const now = Date.now();
       plcSignalHighlightUntil = now + PLC_SIGNAL_HIGHLIGHT_MS;
-      measurementHighlightUntil = now + MEASUREMENT_HIGHLIGHT_MS;
-      byId("original-stage").dataset.plcPresentationDelayMs = "0";
+      const utcMs = Date.parse(trigger.event_source_timestamp || "");
+      if (Number.isFinite(utcMs)) {
+        videoPlcEvents.push({ key: triggerKey, utcMs });
+        if (videoPlcEvents.length > 64) videoPlcEvents.shift();
+      }
     }
 
     updateMeasurementHighlight();
@@ -230,6 +241,9 @@ async function refreshStatus() {
     const healthy = (
       camera.connected
       && processor.ok
+      && !data.recorder?.error
+      && (!camera.measurement_source_time_required
+        || camera.source_clock === "camera_rtcp_sender_report")
       && (!database.enabled || database.ok)
     );
     const label = database.enabled
@@ -255,6 +269,7 @@ const liveStage = byId("original-stage");
 const liveVideoState = byId("live-video-state");
 
 function keepLiveVideoNearEdge() {
+  if (liveVideo.dataset.transport === "webrtc") return;
   if (!liveVideo.buffered.length || liveVideo.readyState < 2) return;
   const liveEdge = liveVideo.buffered.end(liveVideo.buffered.length - 1);
   const latency = liveEdge - liveVideo.currentTime;
@@ -269,6 +284,9 @@ function keepLiveVideoNearEdge() {
 }
 
 function stopLiveVideoTransport() {
+  if (webRtcPlayer) webRtcPlayer.close();
+  webRtcPlayer = null;
+  videoSourceUtcMs = null;
   if (liveStreamAbortController) liveStreamAbortController.abort();
   liveStreamAbortController = null;
   liveMediaSource = null;
@@ -380,7 +398,7 @@ async function consumeLiveStream(mediaSource, generation) {
   }
 }
 
-function startLiveVideo() {
+async function startLiveVideo() {
   const generation = liveStreamGeneration + 1;
   liveStreamGeneration = generation;
   stopLiveVideoTransport();
@@ -389,6 +407,31 @@ function startLiveVideo() {
   liveVideoState.textContent = "Connecting to camera...";
   lastLiveVideoProgressAt = Date.now();
   lastLiveVideoCurrentTime = -1;
+
+  if (new URLSearchParams(location.search).get("transport") === "webrtc"
+    && !webRtcFailed && window.Tx2WebRtcPlayer) {
+    const player = new window.Tx2WebRtcPlayer(liveVideo, (utcMs, metadata) => {
+      const age = utcMs === null ? null : Date.now() - utcMs;
+      videoSourceUtcMs = age !== null && age >= -50 && age <= 3000 ? utcMs : null;
+      liveVideo.dataset.sourceUtcMs = videoSourceUtcMs === null ? "" : String(videoSourceUtcMs);
+      liveVideo.dataset.sourceAgeMs = age === null ? "" : age.toFixed(1);
+      liveVideo.dataset.rtpTimestamp = String(metadata.rtpTimestamp ?? "");
+      updateMeasurementHighlight();
+      noteLiveVideoProgress(true);
+    });
+    webRtcPlayer = player;
+    try {
+      const started = await player.start();
+      if (generation !== liveStreamGeneration) return;
+      if (started) return;
+    } catch (error) {
+      liveVideo.dataset.webRtcError = String(error?.message || error);
+    }
+    player.close();
+    webRtcPlayer = null;
+    webRtcFailed = true;
+  }
+  liveVideo.dataset.transport = "mp4";
 
   if (!window.MediaSource || !MediaSource.isTypeSupported(LIVE_MIME_TYPE)) {
     liveVideo.src = `/api/live/stream.mp4?fallback=${Date.now()}&client_id=${
@@ -425,7 +468,8 @@ function reconnectLiveVideo() {
   }, streamRetryDelayMs);
 }
 
-function noteLiveVideoProgress() {
+function noteLiveVideoProgress(fromPresentedFrame = false) {
+  if (liveVideo.requestVideoFrameCallback && fromPresentedFrame !== true) return;
   const currentTime = Number(liveVideo.currentTime || 0);
   liveVideo.dataset.currentTime = currentTime.toFixed(3);
   if (
@@ -447,7 +491,10 @@ function monitorLiveVideo() {
   if (
     !document.hidden
     && progressAge > timeout
-  ) reconnectLiveVideo();
+  ) {
+    if (liveVideo.dataset.transport === "webrtc") webRtcFailed = true;
+    reconnectLiveVideo();
+  }
 }
 
 liveVideo.addEventListener("playing", () => {
@@ -460,6 +507,13 @@ liveVideo.addEventListener("playing", () => {
   keepLiveVideoNearEdge();
 });
 liveVideo.addEventListener("timeupdate", noteLiveVideoProgress);
+if (liveVideo.requestVideoFrameCallback) {
+  const framePresented = () => {
+    noteLiveVideoProgress(true);
+    liveVideo.requestVideoFrameCallback(framePresented);
+  };
+  liveVideo.requestVideoFrameCallback(framePresented);
+}
 liveVideo.addEventListener("error", reconnectLiveVideo);
 document.addEventListener("visibilitychange", () => {
   if (

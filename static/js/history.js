@@ -46,6 +46,15 @@ function measurement(value) {
   return `${sign}${feet}' ${inchText}"`;
 }
 
+function synchronizationLabel(sync) {
+  if (sync?.status === "source_time_matched") {
+    return `${number(sync.source_to_plc_ms, 1)} ms (limit ${number(sync.tolerance_ms, 0)} ms)`;
+  }
+  return sync?.status === "rejected"
+    ? `Rejected: ${sync.reason || "No source-time match"}`
+    : "Not verified";
+}
+
 function metric(label, value) {
   return `
     <div class="metric">
@@ -203,6 +212,7 @@ async function loadEvent(eventId) {
       ${metric("Recording", `${dateTime(data.recording_started_at)} - ${dateTime(data.recording_ended_at)}`)}
       ${metric("Pieces", `${data.valid_piece_count ?? 0} valid / ${data.detected_piece_count ?? 0} detected`)}
       ${metric("Status", data.status || "-")}
+      ${metric("Camera / PLC timing", synchronizationLabel(data.measurement_sync))}
     </div>
     <div class="section-head">
       <h3>Piece measurements</h3>

@@ -144,6 +144,10 @@ if ($Production) {
 # This MVP is live by default: Python reads the AXIS camera directly through RTSP.
 # If the camera requires auth, set AXIS_USER and AXIS_PASSWORD before running.
 # To test with a file temporarily, change --source rtsp to --source video and pass --video.
+$webRtcArgs = @()
+if (Test-Path -LiteralPath (Join-Path $outputDir "media_gateway\mediamtx.exe")) {
+    $webRtcArgs = @("--live-webrtc", "--webrtc-public-host", "10.14.6.84")
+}
 & $pythonExe $scriptPath `
   --source rtsp `
   --camera-ip $CameraIp `
@@ -173,5 +177,6 @@ if ($Production) {
   --plc-enabled `
   --plc-edge rising `
   --port 8767 `
+  @webRtcArgs `
   @databaseArgs `
   @serverArgs
