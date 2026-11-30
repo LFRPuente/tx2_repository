@@ -550,9 +550,18 @@ The required settings and restrictions are described by
 [NVIDIA driver-model documentation](https://docs.nvidia.com/deploy/nvidia-smi/index.html)
 and Microsoft's
 [RDP hardware-adapter policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-admx-terminalserver#ts-dx-use-full-hwgpu).
-The current agent session is not elevated; no GPU driver mode or RDP policy was
-changed during these diagnostics. TensorRT/NVDEC on the server and browser
-hardware decoding must both be checked again after a driver-mode change.
+An administrator-approved maintenance attempt on 2026-11-30 returned
+`Unable to set driver model ... Not Supported` on this Pass-Through GPU. NVIDIA
+returned exit status zero, but both current and pending modes remained `TCC`.
+The maintenance tool now verifies the pending model before changing RDP policy;
+exit status alone is not treated as success. No Windows restart was issued for
+the rejected mode change. Per-attempt logs, original policy backups and restore
+results are under `outputs/diagnostics/gpu_maintenance*` and
+`outputs/diagnostics/browser_gpu_before*`.
+This driver/VM configuration needs infrastructure review for a supported Windows
+graphics path; administrator elevation alone did not make WDDM available.
+TensorRT/NVDEC and browser hardware decoding must both be checked again after
+any supported driver or GPU-assignment change.
 
 The selected database is the History system of record. Each PLC signal creates an
 idempotent event, snapshots the active model/homography/calibration hashes,
