@@ -1421,7 +1421,8 @@ live_plc_clips/2026-07-27/live_0001_..._rising_raw.mp4
 
 El primer archivo es el video procesado; el segundo es el stream crudo temporal.
 La retencion cuenta eventos y elimina ambos videos junto con el sidecar y la
-evidencia al superar 100 eventos.
+evidencia al superar el limite configurado (1,000 eventos por defecto desde
+2026-11-30). History consulta paginas de 100 y permite cargar eventos anteriores.
 
 El backend resuelve la ruta contra `output_dir` y verifica que permanezca dentro
 de ese root antes de servirla. Se debe conservar la validacion equivalente a
@@ -1623,7 +1624,7 @@ continua pendiente.
 - [x] Importar sidecars previos.
 - [ ] Configurar backup.
 - [ ] Probar restore.
-- [x] Definir retencion de 100 clips y sus eventos.
+- [x] Definir retencion configurable de 1,000 eventos, con paginacion en History.
 - [ ] Definir servicio Windows.
 - [ ] Ejecutar prueba de 8 horas.
 

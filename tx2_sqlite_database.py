@@ -835,6 +835,7 @@ class SQLiteDatabaseRepository:
         *,
         limit: int = 50,
         before: str | None = None,
+        before_id: str | None = None,
     ) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 100))
         try:
@@ -863,10 +864,12 @@ class SQLiteDatabaseRepository:
                         ) AS operator_override_count
                     FROM measurement_event me
                     WHERE (? IS NULL OR me.created_at < ?)
-                    ORDER BY me.created_at DESC
+                      AND (? IS NULL OR (me.created_at, me.id) <
+                          (SELECT created_at, id FROM measurement_event WHERE id = ?))
+                    ORDER BY me.created_at DESC, me.id DESC
                     LIMIT ?
                     """,
-                    (before, before, limit),
+                    (before, before, before_id, before_id, limit),
                 ).fetchall()
                 return [_decode_row(row) or {} for row in rows]
             finally:

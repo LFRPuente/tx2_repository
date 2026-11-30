@@ -485,9 +485,7 @@ class PlcEdgeTests(unittest.TestCase):
         self.assertNotIn('id="plc-measurement-frame"', LIVE_TEMPLATE)
         self.assertNotIn("/api/live/measurement.jpg?event_key=", LIVE_SCRIPT)
         self.assertNotIn("exactFrameReady", LIVE_SCRIPT)
-        self.assertIn("presentationDelayMs", LIVE_SCRIPT)
         self.assertIn("measurementHighlightUntil", LIVE_SCRIPT)
-        self.assertIn("pendingPlcPresentation", LIVE_SCRIPT)
         self.assertIn("updatePlcSignal(data.plc || {})", LIVE_SCRIPT)
         self.assertIn("new MediaSource()", LIVE_SCRIPT)
         self.assertIn("/api/live/heartbeat", LIVE_SCRIPT)
@@ -499,7 +497,6 @@ class PlcEdgeTests(unittest.TestCase):
         self.assertIn("consecutiveStatusFailures", LIVE_SCRIPT)
         self.assertNotIn('setPill(byId("top-state"), "frame error"', LIVE_SCRIPT)
         self.assertNotIn("liveVideo.currentTime =", LIVE_SCRIPT)
-        self.assertIn("livePresentationDelayMs", LIVE_SCRIPT)
         self.assertIn("trimLiveBuffer", LIVE_SCRIPT)
         self.assertIn("/api/live/frame?metadata=1", LIVE_SCRIPT)
         self.assertNotIn('src="/api/live/stream.mp4"', LIVE_TEMPLATE)
@@ -913,6 +910,44 @@ class ClipRecorderTests(unittest.TestCase):
             self.assertFalse(expired_analysis.exists())
             self.assertEqual(database.deleted_event_ids, [])
             self.assertEqual(recorder.error, "")
+
+    def test_retention_keeps_more_than_one_hundred_snapshot_events(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            clip_dir = output_dir / "live_plc_clips" / "2026-11-30"
+            clip_dir.mkdir(parents=True)
+            for index in range(110):
+                (clip_dir / f"snapshot_{index:03}.json").write_text(
+                    json.dumps({"event_id": f"snapshot-{index}", "snapshot_only": True}),
+                    encoding="utf-8",
+                )
+            database = FakeDatabase()
+            recorder = ClipRecorder(
+                SimpleNamespace(output_dir=output_dir, max_clips=1000),
+                FrameBuffer(maxlen=8), database=database,
+            )
+            recorder._enforce_retention()
+            self.assertEqual(len(list(clip_dir.glob("*.json"))), 110)
+            self.assertEqual(database.deleted_event_ids, [])
+
+    def test_retention_removes_only_events_beyond_the_configured_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            clip_dir = output_dir / "live_plc_clips" / "2026-11-30"
+            clip_dir.mkdir(parents=True)
+            for index in range(5):
+                (clip_dir / f"snapshot_{index:03}.json").write_text(
+                    json.dumps({"event_id": f"snapshot-{index}", "snapshot_only": True}),
+                    encoding="utf-8",
+                )
+            database = FakeDatabase()
+            recorder = ClipRecorder(
+                SimpleNamespace(output_dir=output_dir, max_clips=3),
+                FrameBuffer(maxlen=8), database=database,
+            )
+            recorder._enforce_retention()
+            self.assertEqual(len(list(clip_dir.glob("*.json"))), 3)
+            self.assertEqual(set(database.deleted_event_ids), {"snapshot-0", "snapshot-1"})
 
     def test_configuration_snapshot_refreshes_after_calibration_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

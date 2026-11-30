@@ -318,7 +318,9 @@ measurement once, then stores:
 
 It does not open an MP4 writer, create a processed clip, or create a RAW clip.
 An event with no detected pieces is still discarded and does not enter
-History. Retention remains limited to the 100 newest saved events. To restore
+History. Retention keeps the 1,000 newest saved events. The launcher accepts
+`-MaxEvents` to override this limit; Python exposes the same setting as
+`--max-clips`, including for snapshot-only events. To restore
 the existing 8-second clip implementation later, remove `--snapshot-only` from
 `run_live_mvp_app.ps1` and restore `--save-raw-clips` only if RAW collection is
 needed again.
@@ -413,8 +415,9 @@ against OpenCV. The rectified image differed by at most one 8-bit color level;
 the detected front and calibrated measurement matched exactly (`0 px` and
 `0 in` difference). Full PyTorch CUDA Sobel was not selected for production:
 real events spent 287-722 ms synchronizing small ROIs after TensorRT, while the
-same OpenCV Sobel stage normally used 3-8 ms. The deployed hybrid keeps the
-large homography on the L40S and avoids that per-piece synchronization cost.
+same OpenCV Sobel stage normally used 3-8 ms. The deployed default uses OpenCV
+CPU for homography and Sobel because the full-resolution PyTorch transfers also
+increased homography latency. TensorRT inference and NVDEC remain on the L40S.
 NVDEC still downloads BGR frames to host memory for the PLC ring buffer, so
 this is not a zero-CPU pipeline. Keeping decoded surfaces entirely on the GPU
 requires a CUDA-native decoder/buffer integration rather than the current
@@ -440,13 +443,15 @@ while accepting the PLC edge, before starting the asynchronous YOLO task, so a
 busy inference queue cannot replace it with a different frame. The same frame
 is embedded in the saved evidence JPEG with a green perimeter. The Live UI does
 not replace the continuous video with that JPEG. It marks the uninterrupted
-video with a green perimeter at the synchronized presentation time, then
-updates the diagram when the result with the matching `plc_event_key`
-completes. The saved evidence and measurements still use the exact PLC-aligned
-frame.
-For presentation, the UI subtracts the PLC event age from the current MSE
-live-edge latency and delays only the green indicator by the remaining amount;
-the video itself is never paused, replaced, or seeked for a PLC event.
+video with a green perimeter as soon as the browser receives a new PLC event,
+then updates the diagram as soon as a new measurement result is available.
+The deployed launcher uses `--measurement-delay-seconds 0` and
+`--pre-trigger-seconds 0`. There is no additional presentation delay based on
+the browser's media buffer. The green perimeter indicates event receipt; it
+does not establish synchronization with the camera exposure time. The saved
+frame is selected by its application receive timestamp, so decoder or transport
+buffering can still cause a discrepancy with the physical cut. The video is
+never paused, replaced, or seeked for a PLC event.
 
 `/api/live/frame?metadata=1` exposes `preview_frame_utc` and
 `preview_frame_age_ms`. The PLC payload exposes `delivery_latency_ms`, while
@@ -456,7 +461,7 @@ alignment, processing time, and browser presentation when diagnosing timing.
 
 The database reconciler also verifies retained sidecar event IDs against the
 active database. A sidecar marked as synced is imported again if its database
-row is missing, keeping History aligned with the 100 retained clips.
+row is missing, keeping History aligned with the retained events.
 
 The deployed `outputs/table_measurement_calibration.json` currently contains no
 `exclusion_zones`. The filtering and overlay support are active in code, but
@@ -473,8 +478,21 @@ http://127.0.0.1:8767/history
 Each new history entry contains PLC event metadata, the per-piece measurements,
 and only the canonical PLC-signal evidence image with a green perimeter. New
 snapshot-only events have no video player or `Raw clip` action. Historical MP4
-events remain readable. The app retains the 100 most recent events and removes
-their sidecar and evidence assets automatically when they expire.
+events remain readable. The app retains the 1,000 most recent events and removes
+their sidecar and evidence assets automatically when they expire. History loads
+100 entries at a time; select `Load older events` to browse the rest. Pagination
+uses the event ID and creation timestamp together so identical timestamps and
+new incoming events do not skip or repeat entries. Existing events deleted by
+the previous retention policy are not restored by increasing the limit.
+
+A live input check on 2026-11-30 compared an independent 50 ms OPC UA
+subscription with the application's event reads. All three new `MeasureLength`
+rising edges matched once each, with absolute reader differences below 42 ms
+and good OPC status. Their selected camera frames were received 73-327 ms before
+the app read the signal. The camera reader also experienced a restart after
+3.5 seconds without a frame. Correct OPC event reception does not prove camera
+exposure or physical-cut synchronization; transport and decoding still need
+separate observation.
 
 The selected database is the History system of record. Each PLC signal creates an
 idempotent event, snapshots the active model/homography/calibration hashes,

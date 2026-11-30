@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TX2 Measurement History</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/history.css') }}">
-  <script src="{{ url_for('static', filename='js/history.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='js/history.js') }}?v=20261130-history-pages" defer></script>
 </head>
 <body>
   <div class="app">
@@ -21,6 +21,10 @@
         </div>
         <div class="list" id="event-list">
           <div class="empty">Loading events...</div>
+        </div>
+        <div class="history-actions">
+          <button class="btn" id="load-more" type="button" hidden>Load older events</button>
+          <span class="muted" id="history-error" role="status"></span>
         </div>
       </section>
 

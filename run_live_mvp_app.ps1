@@ -7,6 +7,8 @@ param(
     [ValidateSet("auto", "cpu", "cuda", "cuda:0")]
     [string]$Device = "auto",
     [string]$CameraIp = "10.14.115.241",
+    [ValidateRange(1, 1000000)]
+    [int]$MaxEvents = 1000,
     [string]$ListenAddress
 )
 
@@ -53,6 +55,7 @@ else {
 Write-Host "Camera: $CameraIp"
 Write-Host "YOLO confidence: $Confidence"
 Write-Host "YOLO device: $Device"
+Write-Host "History retention: $MaxEvents saved events"
 Write-Host "Homography: $(Join-Path $outputDir 'homography_selection.json')"
 Write-Host "Calibration: $(Join-Path $outputDir 'table_measurement_calibration.json')"
 
@@ -161,12 +164,12 @@ if ($Production) {
   --video-encoder nvenc `
   --video-bitrate-mbps 16 `
   --processing-cache-frames 320 `
-  --pre-trigger-seconds 2 `
+  --pre-trigger-seconds 0 `
   --snapshot-only `
   --raw-camera-resolution 2880x2160 `
   --raw-record-fps 10 `
   --measurement-delay-seconds 0 `
-  --max-clips 100 `
+  --max-clips $MaxEvents `
   --plc-enabled `
   --plc-edge rising `
   --port 8767 `

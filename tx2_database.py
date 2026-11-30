@@ -841,6 +841,7 @@ class DatabaseRepository:
         *,
         limit: int = 50,
         before: str | None = None,
+        before_id: str | None = None,
     ) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 100))
         query = """
@@ -866,13 +867,15 @@ class DatabaseRepository:
                 LIMIT 1
             ) video ON true
             WHERE (%(before)s::timestamptz IS NULL OR me.created_at < %(before)s::timestamptz)
-            ORDER BY me.created_at DESC
+              AND (%(before_id)s::uuid IS NULL OR (me.created_at, me.id) <
+                  (SELECT created_at, id FROM measurement_event WHERE id = %(before_id)s::uuid))
+            ORDER BY me.created_at DESC, me.id DESC
             LIMIT %(limit)s
         """
         try:
             with self.pool.connection(timeout=5.0) as connection:
                 with connection.cursor() as cursor:
-                    cursor.execute(query, {"limit": limit, "before": before})
+                    cursor.execute(query, {"limit": limit, "before": before, "before_id": before_id})
                     return [dict(row) for row in cursor.fetchall()]
         except Exception as exc:
             raise DatabaseUnavailable(f"Could not list measurement events: {exc}") from exc

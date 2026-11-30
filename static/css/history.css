@@ -109,8 +109,21 @@ h2 {
 
 .list {
   display: grid;
-  max-height: calc(100vh - 120px);
+  max-height: calc(100vh - 180px);
   overflow: auto;
+}
+
+.history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+}
+
+.btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 .event {

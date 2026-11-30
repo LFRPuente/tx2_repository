@@ -19,8 +19,10 @@ class FakeDatabase:
     def __init__(self) -> None:
         self.last_update = None
         self.conflict = False
+        self.last_list_request = None
 
-    def list_measurement_events(self, *, limit: int, before: str | None):
+    def list_measurement_events(self, *, limit: int, before: str | None, before_id: str | None = None):
+        self.last_list_request = {"limit": limit, "before": before, "before_id": before_id}
         return [
             {
                 "id": "11111111-1111-1111-1111-111111111111",
@@ -97,6 +99,14 @@ class HistoryApiTests(unittest.TestCase):
         payload = response.get_json()
         self.assertEqual(payload["database_mode"], "sqlite")
         self.assertNotIn("warning", payload)
+
+    def test_history_passes_cursor_and_keeps_each_page_bounded(self) -> None:
+        cursor = "11111111-1111-1111-1111-111111111111"
+        response = self.client.get(f"/api/history/events?limit=1000&before_id={cursor}")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(live._database.last_list_request,
+                         {"limit": 100, "before": None, "before_id": cursor})
 
     def test_operator_measurement_converts_units_and_records_identity(self) -> None:
         response = self.client.patch(

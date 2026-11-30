@@ -19,6 +19,8 @@ const dateTime = (value) => (
 let activeEventId = "";
 let activeEvent = null;
 let editingPiece = null;
+let historyCursor = "";
+let loadedEventCount = 0;
 const initialEventId = location.pathname.startsWith("/history/")
   ? decodeURIComponent(location.pathname.split("/").pop() || "")
   : "";
@@ -216,22 +218,33 @@ async function loadEvent(eventId) {
   bindPieceActions();
 }
 
-async function loadHistory() {
-  const response = await fetch("/api/history/events?limit=100");
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data.error || "Could not load history");
-  }
+async function loadHistory(append = false) {
+  const moreButton = byId("load-more");
+  moreButton.disabled = true;
+  byId("history-error").textContent = "";
+  try {
+    const params = new URLSearchParams({ limit: "100" });
+    if (append) params.set("before_id", historyCursor);
+    const response = await fetch(`/api/history/events?${params}`, { cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data.error || "Could not load history");
+    }
 
-  byId("event-count").textContent = `${data.count} saved events`;
-  if (!data.events.length) {
-    byId("event-list").innerHTML = (
-      '<div class="empty">No PLC events have been saved.</div>'
-    );
-    return;
-  }
+    loadedEventCount = append ? loadedEventCount + data.events.length : data.events.length;
+    byId("event-count").textContent = `${loadedEventCount} events loaded`;
+    moreButton.hidden = data.events.length < 100;
+    if (!data.events.length) {
+      if (!append) {
+        byId("event-list").innerHTML = (
+          '<div class="empty">No PLC events have been saved.</div>'
+        );
+      }
+      return;
+    }
 
-  byId("event-list").innerHTML = data.events.map((event) => `
+    historyCursor = String(data.events[data.events.length - 1].id);
+    const markup = data.events.map((event) => `
     <button class="event" data-event-id="${escapeHtml(event.id)}">
       <strong>${escapeHtml(dateTime(event.plc_source_timestamp || event.app_received_at || event.created_at))}</strong>
       <span>${escapeHtml(event.valid_piece_count ?? 0)} valid /
@@ -239,20 +252,28 @@ async function loadHistory() {
         ${escapeHtml(event.status || "-")}
       </span>
     </button>
-  `).join("");
-  document.querySelectorAll(".event").forEach((button) => {
-    button.addEventListener(
-      "click",
-      () => loadEvent(button.dataset.eventId),
-    );
-  });
+    `).join("");
+    if (append) byId("event-list").insertAdjacentHTML("beforeend", markup);
+    else byId("event-list").innerHTML = markup;
 
-  const initial = (
-    data.events.find((event) => String(event.id) === initialEventId)
-    || data.events[0]
-  );
-  await loadEvent(String(initial.id));
+    if (!append) await loadEvent(initialEventId || String(data.events[0].id));
+  } finally {
+    moreButton.disabled = false;
+  }
 }
+
+byId("event-list").addEventListener("click", (event) => {
+  const button = event.target.closest(".event");
+  if (button) loadEvent(button.dataset.eventId).catch((error) => {
+    byId("history-error").textContent = error.message || error;
+  });
+});
+
+byId("load-more").addEventListener("click", () => {
+  loadHistory(true).catch((error) => {
+    byId("history-error").textContent = error.message || error;
+  });
+});
 
 function openCorrection(pieceId) {
   editingPiece = activeEvent?.pieces?.find(

@@ -81,6 +81,7 @@ DEFAULT_WATCHDOG_NODE = "ns=2;s=ControlLogix.AS20.VisionSystem.VisionWD"
 DEFAULT_EVENT_NODE = "ns=2;s=ControlLogix.AS20.VisionSystem.MeasureLength"
 DEFAULT_PRE_TRIGGER_SECONDS = 2.0
 DEFAULT_MEASUREMENT_DELAY_SECONDS = 0.0
+DEFAULT_MAX_SAVED_EVENTS = 1000
 MEASUREMENT_MARKER_DURATION_SECONDS = 0.8
 CAMERA_FRAME_STALE_SECONDS = 3.0
 CAMERA_STARTUP_TIMEOUT_SECONDS = 12.0
@@ -304,6 +305,7 @@ def compact_recorder_status(status: dict[str, Any]) -> dict[str, Any]:
         "record_seconds",
         "pre_trigger_seconds",
         "snapshot_only",
+        "max_saved_events",
         "measurement_delay_seconds",
         "measurement_marker_active",
         "save_raw_clips",
@@ -831,7 +833,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=DEFAULT_MEASUREMENT_DELAY_SECONDS,
     )
-    parser.add_argument("--max-clips", type=int, default=100)
+    parser.add_argument(
+        "--max-clips", type=int, default=DEFAULT_MAX_SAVED_EVENTS,
+        help="Maximum saved PLC events, including snapshot-only events.",
+    )
     parser.add_argument("--plc-enabled", action="store_true")
     parser.add_argument("--plc-endpoint", default=DEFAULT_ENDPOINT)
     parser.add_argument("--watchdog-node", default=DEFAULT_WATCHDOG_NODE)
@@ -2172,6 +2177,11 @@ class ClipRecorder:
                 "snapshot_only": bool(
                     getattr(self.args, "snapshot_only", False)
                 ),
+                "max_saved_events": max(
+                    1,
+                    int(getattr(self.args, "max_clips", DEFAULT_MAX_SAVED_EVENTS)
+                        or DEFAULT_MAX_SAVED_EVENTS),
+                ),
                 "save_raw_clips": bool(
                     getattr(self.args, "save_raw_clips", False)
                     and not getattr(self.args, "snapshot_only", False)
@@ -3369,7 +3379,7 @@ class ClipRecorder:
                 self.active_recordings.pop(clip_index, None)
 
     def _enforce_retention(self) -> None:
-        max_clips = max(1, int(self.args.max_clips or 100))
+        max_clips = max(1, int(self.args.max_clips or DEFAULT_MAX_SAVED_EVENTS))
         valid_sidecars: list[tuple[Path, dict[str, Any]]] = []
         for json_path in clip_sidecars(self.args.output_dir):
             try:
@@ -4405,12 +4415,20 @@ def api_history_events():
     except ValueError:
         return jsonify(error="limit must be an integer"), 400
     limit = max(1, min(limit, 100))
+    before_id = request.args.get("before_id")
     if _database is None:
         events = []
-        for json_path in clip_sidecars(_args.output_dir)[:limit]:
+        for json_path in clip_sidecars(_args.output_dir):
             event = legacy_history_event(json_path, detail=False)
             if event is not None:
                 events.append(event)
+        if before_id:
+            position = next(
+                (i for i, event in enumerate(events) if str(event["id"]) == before_id),
+                len(events),
+            )
+            events = events[position + 1:]
+        events = events[:limit]
         return jsonify(
             events=events,
             count=len(events),
@@ -4422,6 +4440,7 @@ def api_history_events():
         events = _database.list_measurement_events(
             limit=limit,
             before=request.args.get("before"),
+            before_id=before_id,
         )
     except DatabaseUnavailable as exc:
         return jsonify(error=str(exc), database_mode=mode), 503

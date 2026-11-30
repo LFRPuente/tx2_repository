@@ -3,8 +3,6 @@ const byId = (id) => document.getElementById(id);
 let lastPlcTriggerKey = null;
 let plcSignalHighlightUntil = 0;
 let measurementHighlightUntil = 0;
-let pendingPlcPresentation = null;
-let pendingDiagramResult = null;
 let analysisRequestInFlight = false;
 let statusRequestInFlight = false;
 let lastDiagramFrameIndex = null;
@@ -134,45 +132,7 @@ function plcTriggerKey(plc, trigger) {
   ].join("|");
 }
 
-function livePresentationDelayMs(trigger) {
-  let liveLatencyMs = 0;
-  if (liveVideo.buffered.length && liveVideo.readyState >= 1) {
-    const liveEdge = liveVideo.buffered.end(liveVideo.buffered.length - 1);
-    liveLatencyMs = Math.max(0, (liveEdge - liveVideo.currentTime) * 1000);
-  }
-  const timestamp = trigger.event_source_timestamp || trigger.read_utc;
-  const parsed = timestamp ? new Date(timestamp).getTime() : Number.NaN;
-  const eventAgeMs = Number.isFinite(parsed) ? Math.max(0, Date.now() - parsed) : 0;
-  return Math.min(2000, Math.max(0, liveLatencyMs - eventAgeMs));
-}
-
-function presentPendingPlcEvent() {
-  const now = Date.now();
-  if (
-    pendingPlcPresentation
-    && !pendingPlcPresentation.presentationStarted
-    && now >= pendingPlcPresentation.presentAt
-  ) {
-    plcSignalHighlightUntil = now + PLC_SIGNAL_HIGHLIGHT_MS;
-    measurementHighlightUntil = now + MEASUREMENT_HIGHLIGHT_MS;
-    pendingPlcPresentation.presentationStarted = true;
-  }
-  if (
-    pendingPlcPresentation?.resultReady
-    && pendingPlcPresentation.presentationStarted
-  ) {
-    pendingPlcPresentation = null;
-  }
-
-  if (
-    pendingDiagramResult
-    && !pendingPlcPresentation
-  ) {
-    lastDiagramFrameIndex = pendingDiagramResult.frame_index;
-    updateDiagram(pendingDiagramResult);
-    pendingDiagramResult = null;
-  }
-
+function updateMeasurementHighlight() {
   byId("original-stage").classList.toggle(
     "measurement-taken",
     Date.now() < measurementHighlightUntil,
@@ -187,14 +147,12 @@ function updatePlcSignal(plc) {
   if (!plc.connected) {
     plcSignalHighlightUntil = 0;
     measurementHighlightUntil = 0;
-    pendingPlcPresentation = null;
     signal.className = "plc-signal offline";
     text.textContent = "PLC disconnected";
     signal.title = "";
   } else if (!trigger) {
     plcSignalHighlightUntil = 0;
     measurementHighlightUntil = 0;
-    pendingPlcPresentation = null;
     signal.className = "plc-signal";
     text.textContent = "Waiting for PLC signal";
     signal.title = "";
@@ -206,20 +164,12 @@ function updatePlcSignal(plc) {
     );
     if (receivedNow) {
       const now = Date.now();
-      const presentationDelayMs = livePresentationDelayMs(trigger);
-      byId("original-stage").dataset.plcPresentationDelayMs = (
-        presentationDelayMs.toFixed(0)
-      );
-      pendingPlcPresentation = {
-        key: triggerKey,
-        resultReady: false,
-        presentAt: now + presentationDelayMs,
-        presentationStarted: false,
-      };
-      pendingDiagramResult = null;
+      plcSignalHighlightUntil = now + PLC_SIGNAL_HIGHLIGHT_MS;
+      measurementHighlightUntil = now + MEASUREMENT_HIGHLIGHT_MS;
+      byId("original-stage").dataset.plcPresentationDelayMs = "0";
     }
 
-    presentPendingPlcEvent();
+    updateMeasurementHighlight();
 
     const highlighting = Date.now() < plcSignalHighlightUntil;
     const time = signalTime(trigger);
@@ -248,18 +198,11 @@ async function refreshAnalysis() {
 
     const result = data.result;
     updatePlcSignal(data.plc || {});
-    if (
-      result
-      && pendingPlcPresentation
-      && result.plc_event_key === pendingPlcPresentation.key
-    ) {
-      pendingPlcPresentation.resultReady = true;
-      pendingDiagramResult = result;
-    } else if (result && result.frame_index !== lastDiagramFrameIndex) {
+    if (result && result.frame_index !== lastDiagramFrameIndex) {
       lastDiagramFrameIndex = result.frame_index;
       updateDiagram(result);
     }
-    presentPendingPlcEvent();
+    updateMeasurementHighlight();
   } catch {
     // Preserve the last valid UI state during a transient metadata failure.
   } finally {

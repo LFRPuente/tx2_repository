@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+import uuid
 from decimal import Decimal
 from pathlib import Path
 
@@ -141,6 +142,39 @@ class SQLiteDatabaseTests(unittest.TestCase):
             any(asset["asset_type"] == "raw_video" for asset in detail["assets"])
         )
         self.assertTrue(self.repository.health().ok)
+
+    def test_pagination_keeps_tied_timestamps_and_ignores_newer_insertions(self) -> None:
+        sidecar_path, event_id = write_sidecar(self.output_dir)
+        self.repository.sync_sidecar(sidecar_path, self.output_dir)
+        connection = self.repository._connect()
+        try:
+            columns = [row["name"] for row in connection.execute("PRAGMA table_info(measurement_event)")]
+            expressions = [
+                "?" if name in {"id", "event_key"} else
+                "NULL" if name in {"legacy_sidecar_path", "canonical_snapshot_id"} else name
+                for name in columns
+            ]
+            query = (f"INSERT INTO measurement_event ({','.join(columns)}) "
+                     f"SELECT {','.join(expressions)} FROM measurement_event WHERE id = ?")
+            with connection:
+                for index in range(110):
+                    connection.execute(query, (str(uuid.UUID(int=index + 1)), f"key-{index}", event_id))
+            first = self.repository.list_measurement_events(limit=100)
+            newer_id = str(uuid.UUID(int=1000))
+            with connection:
+                connection.execute(query, (newer_id, "newer-key", event_id))
+                connection.execute("UPDATE measurement_event SET created_at = ? WHERE id = ?",
+                                   ("2099-01-01T00:00:00+00:00", newer_id))
+        finally:
+            connection.close()
+
+        second = self.repository.list_measurement_events(limit=100, before_id=first[-1]["id"])
+        self.assertEqual(len(first), 100)
+        self.assertEqual(len(second), 11)
+        ids = [event["id"] for event in first + second]
+        self.assertEqual(len(set(ids)), 111)
+        self.assertNotIn(newer_id, ids)
+        self.assertEqual(self.repository.list_measurement_events(limit=1)[0]["id"], newer_id)
 
     def test_operator_corrections_are_audited_and_survive_resync(self) -> None:
         sidecar_path, event_id = write_sidecar(self.output_dir)
