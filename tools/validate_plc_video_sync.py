@@ -8,7 +8,7 @@ import struct
 import sys
 import time
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -90,6 +90,8 @@ class ReferenceTimes:
         if not self.references or not self.timescale:
             return None
         last = self.references[-1]
+        if last['flags'] != 24:
+            return None
         return last['unix'] - last['media_ticks'] / self.timescale
 
 
@@ -137,13 +139,20 @@ def main(argv=None):
         parser.error('--seconds must be at least 15 and --signals must be nonnegative')
     BASE = args.url.rstrip('/')
     try:
+        from playwright.sync_api import Error as PlaywrightError
         from playwright.sync_api import sync_playwright
     except ModuleNotFoundError:
         sys.path.insert(0, str(ROOT / 'outputs/diagnostics/browser_probe_deps'))
+        from playwright.sync_api import Error as PlaywrightError
         from playwright.sync_api import sync_playwright
 
-    started = datetime.now(timezone.utc).isoformat()
+    started = datetime.now(UTC).isoformat()
     baseline = status()
+    presentation = baseline.get('live_stream', {}).get('presentation') or {}
+    if presentation.get('source_clock_verified') is False:
+        print('BLOCKED: the presentation does not carry a verified camera source clock; '
+              'host/encoder timestamps cannot prove PLC/video synchronization.', flush=True)
+        return 2
     baseline_key = (baseline['plc'].get('last_trigger') or {}).get('event_key')
     refs = ReferenceTimes()
     request_id = None
@@ -181,7 +190,7 @@ def main(argv=None):
                     initial = cdp.send('Network.streamResourceContent', {'requestId': request_id})
                     if initial.get('bufferedData'):
                         refs.feed(base64.b64decode(initial['bufferedData']))
-                except Exception as exc:
+                except (PlaywrightError, ValueError, TypeError, KeyError) as exc:
                     network_errors.append(type(exc).__name__ + ': ' + str(exc))
 
             def on_data(event):
@@ -240,7 +249,6 @@ def main(argv=None):
                 if network_errors and frozen_origin is None and elapsed > 15:
                     break
             green_events = page.evaluate('window.__syncGreenEvents')
-            frames = page.evaluate('window.__syncFrames')
             screenshot = ROOT / 'outputs/diagnostics/plc_video_sync_live.png'
             screenshot.parent.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=str(screenshot), full_page=True)
@@ -253,20 +261,24 @@ def main(argv=None):
         if trigger is None or frame is None or frozen_origin is None or frame['generation'] != mapped_generation:
             continue
         displayed = frozen_origin + frame['mediaTime']
-        plc_utc = datetime.fromisoformat(trigger['read_utc']).timestamp()
+        if not trigger.get('event_source_timestamp'):
+            continue
+        plc_utc = datetime.fromisoformat(trigger['event_source_timestamp']).timestamp()
         measurements.append({'event_key':event['key'],'plc_read_utc':trigger['read_utc'],
-            'green_utc':datetime.fromtimestamp(event['utcMs']/1000,timezone.utc).isoformat(timespec='milliseconds'),
-            'displayed_camera_utc':datetime.fromtimestamp(displayed,timezone.utc).isoformat(timespec='milliseconds'),
-            'green_after_plc_read_ms':round(event['utcMs']-plc_utc*1000,1),
+            'plc_source_timestamp':trigger['event_source_timestamp'],
+            'green_utc':datetime.fromtimestamp(event['utcMs']/1000,UTC).isoformat(timespec='milliseconds'),
+            'displayed_camera_utc':datetime.fromtimestamp(displayed,UTC).isoformat(timespec='milliseconds'),
+            'green_after_plc_source_ms':round(event['utcMs']-plc_utc*1000,1),
             'displayed_frame_before_plc_ms':round((plc_utc-displayed)*1000,1),
             'displayed_frame_age_at_green_ms':round(event['utcMs']-displayed*1000,1),
-            'measurement_frame_receive_offset_ms':trigger.get('measurement_frame_offset_ms')})
+            'measurement_frame_offset_ms':trigger.get('measurement_frame_offset_ms'),
+            'measurement_frame_offset_basis':trigger.get('measurement_frame_offset_basis')})
     ages=[s['video_age_ms'] for s in samples]
-    report={'started_utc':started,'finished_utc':datetime.now(timezone.utc).isoformat(),
+    report={'started_utc':started,'finished_utc':datetime.now(UTC).isoformat(),
         'verification':'PLC_EVENTS_OBSERVED' if measurements else 'NO_MATCHED_PLC_EVENTS',
         'browser_graphics':graphics,
         'producer_references':len(refs.references),'timescale':refs.timescale,
-        'reference_flags':sorted(set(r['flags'] for r in refs.references)),
+        'reference_flags':sorted({r['flags'] for r in refs.references}),
         'video_age_ms_median':statistics.median(ages) if ages else None,
         'video_age_ms_max':max(ages) if ages else None,
         'fresh_plc_events':len(app_events),'matched_green_events':measurements,
@@ -275,8 +287,9 @@ def main(argv=None):
                        'FFmpeg can use its host clock before the first RTCP sender report; verify camera clock separately.',
                        'This browser session may use software video decoding and does not characterize every operator workstation.',
                        'Camera reference is video source time; exact exposure and physical-cut time are not independently measured.',
-                       'Measurement frame offset is application receive time, not camera exposure time.']}
-    output=args.output or ROOT/'outputs/diagnostics'/('plc_video_sync_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ')+'.json')
+                       'This diagnostic freezes one media-clock origin; use validate_live_transports.py for exact per-frame green identity.',
+                       'Measurement offsets must be interpreted with their recorded source/receipt basis.']}
+    output=args.output or ROOT/'outputs/diagnostics'/('plc_video_sync_'+datetime.now(UTC).strftime('%Y%m%d_%H%M%SZ')+'.json')
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report,indent=2),encoding='utf-8')
     print('REPORT',str(output),flush=True)
@@ -284,4 +297,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

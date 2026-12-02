@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import struct
+import threading
 from datetime import UTC, datetime
 from typing import Any
 
@@ -22,6 +23,39 @@ def utc_text(value: float) -> str:
     return datetime.fromtimestamp(value, UTC).isoformat(timespec="microseconds")
 
 
+class RtspIngressStats:
+    """Raw demux observations, before the application decides what to queue."""
+
+    def __init__(self) -> None:
+        self.previous_received = None
+        self.previous_pts = None
+        self.stats = dict(
+            demuxed=0, queued=0, missing_pts=0, awaiting_keyframe=0,
+            gop_limit=0, stale_source=0, stale_recoveries=0, corrupt=0, discarded_corrupt=0,
+            native_pts_gaps_over_100ms=0,
+            max_native_pts_gap_ms=0.0, max_demux_interval_ms=0.0,
+        )
+
+    def observe(self, packet: Any, received: float) -> None:
+        self.stats["demuxed"] += 1
+        self.stats["corrupt"] += int(getattr(packet, "is_corrupt", False))
+        if self.previous_received is not None:
+            gap = (received - self.previous_received) * 1000
+            self.stats["max_demux_interval_ms"] = max(self.stats["max_demux_interval_ms"], gap)
+        self.previous_received = received
+        if packet.pts is not None and packet.time_base:
+            pts = float(packet.pts * packet.time_base)
+            if self.previous_pts is not None:
+                gap = (pts - self.previous_pts) * 1000
+                self.stats["native_pts_gaps_over_100ms"] += int(gap > 100)
+                self.stats["max_native_pts_gap_ms"] = max(self.stats["max_native_pts_gap_ms"], gap)
+            self.previous_pts = pts
+
+    def record(self, disposition: str) -> dict[str, Any]:
+        self.stats[disposition] += 1
+        return self.stats.copy()
+
+
 class EncodedCameraFrame:
     """Decode the selected access unit and its H264 references only on demand."""
 
@@ -29,8 +63,38 @@ class EncodedCameraFrame:
         self.packets = packets
         self.extradata = extradata
         self.pts = pts
+        self._decoded = None
+        self.decoded_lock = threading.Lock()
 
-    def to_ndarray(self, *, format: str, threads: int = 1) -> Any:
+    def cache_decoded(self, frame: Any) -> None:
+        with self.decoded_lock:
+            if (
+                frame.pts != self.pts
+                or frame.format.name != "cuda"
+                or getattr(frame, "is_corrupt", False)
+            ):
+                raise ValueError(
+                    "Decoded GPU frame does not match the original camera PTS"
+                )
+            self._decoded = (self.pts, frame)
+
+    def clear_decoded(self) -> None:
+        with self.decoded_lock:
+            self._decoded = None
+
+    def pin_decoded(self) -> Any:
+        with self.decoded_lock:
+            decoded = self._decoded
+        if decoded is None:
+            return None
+        if decoded[0] != self.pts:
+            raise ValueError("Cached GPU source PTS changed")
+        return decoded[1]
+
+    def to_ndarray(self, *, format: str, threads: int = 1, use_cache: bool = True) -> Any:
+        decoded = self.pin_decoded() if use_cache else None
+        if decoded is not None:
+            return decoded.to_ndarray(format=format, threads=threads)
         import av
 
         hardware = av.codec.hwaccel.HWAccel(
@@ -54,6 +118,11 @@ class EncodedCameraFrame:
                         "Camera measurements require NVIDIA hardware decoding"
                     )
                 if frame.pts == self.pts:
+                    if (
+                        frame.format.name != "cuda"
+                        or getattr(frame, "is_corrupt", False)
+                    ):
+                        raise ValueError("The selected camera frame is corrupt or not on NVIDIA hardware")
                     return frame.to_ndarray(format=format, threads=threads)
         raise ValueError(
             "The selected camera timestamp did not decode to its matching frame"
@@ -98,11 +167,15 @@ class CameraSourceClock:
             or frame.pts is None
             or frame.time_base is None
         ):
-            return {"source_clock": "unavailable"}
+            return {"source_clock": "unavailable", "source_clock_generation": self.generation}
         source = self.origin + float(frame.pts * frame.time_base)
         age = received_unix - source
         if not math.isfinite(age) or not -0.050 <= age <= 3.0:
-            return {"source_clock": "invalid", "source_age_ms": round(age * 1000, 3)}
+            return {
+                "source_clock": "invalid",
+                "source_clock_generation": self.generation,
+                "source_age_ms": round(age * 1000, 3),
+            }
         return {
             "source_clock": "camera_rtcp_sender_report",
             "source_unix": source,
@@ -145,6 +218,9 @@ def source_sync_evidence(
         "source_to_plc_ms": round(offset_ms, 3),
         "tolerance_ms": tolerance_ms,
         "frame_receive_age_ms": source.get("source_age_ms"),
+        "camera_clock_session": source.get("source_clock_session"),
         "camera_clock_generation": source.get("source_clock_generation"),
+        "camera_source_pts": source.get("source_pts"),
+        "camera_source_time_base": source.get("source_time_base"),
         "physical_cut_verified": False,
     }

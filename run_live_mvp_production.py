@@ -9,6 +9,9 @@ from waitress import create_server
 
 import live_mvp_app as live
 
+WAITRESS_OUTBUF_HIGH_WATERMARK = 256 * 1024
+WAITRESS_OUTBUF_OVERFLOW = 512 * 1024
+
 
 def parse_production_args(
     argv: list[str] | None = None,
@@ -25,7 +28,11 @@ def parse_production_args(
     production.waitress_host = production.waitress_host.strip()
     if not production.waitress_host:
         parser.error("--waitress-host must not be empty")
-    return production, live.parse_args(runtime_argv)
+    runtime = live.parse_args(runtime_argv)
+    if runtime.source_rtsp_transport != "tcp":
+        parser.error("Production camera capture requires TCP; UDP can deliver incomplete pictures")
+    runtime.isolate_source_presentation = True
+    return production, runtime
 
 
 def main() -> int:
@@ -42,6 +49,8 @@ def main() -> int:
         port=int(runtime.args.port),
         threads=int(production.waitress_threads),
         channel_timeout=int(production.waitress_channel_timeout),
+        outbuf_high_watermark=WAITRESS_OUTBUF_HIGH_WATERMARK,
+        outbuf_overflow=WAITRESS_OUTBUF_OVERFLOW,
         ident="TX2-Measurement",
     )
 

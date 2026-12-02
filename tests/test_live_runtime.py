@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import io
 import sys
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -33,6 +35,9 @@ class FakeProcessor(FakeComponent):
 
 
 class FakeRecorder(FakeComponent):
+    def recover_interrupted_retention(self) -> None:
+        self.events.append("recorder.recover_retention")
+
     def validate_configuration(self) -> None:
         self.events.append("recorder.validate")
 
@@ -74,6 +79,17 @@ class LiveRuntimeTests(unittest.TestCase):
         self.assertEqual(server.waitress_host, "10.14.6.84")
         self.assertEqual(runtime.port, 9001)
         self.assertEqual(runtime.live_stream_fps, 10.0)
+        self.assertEqual(runtime.source_rtsp_transport, "tcp")
+        self.assertTrue(runtime.isolate_source_presentation)
+
+    def test_production_disallows_udp_camera_capture(self) -> None:
+        errors = io.StringIO()
+        with redirect_stderr(errors), self.assertRaises(SystemExit) as exit_code:
+            production.parse_production_args([
+                "--source", "rtsp", "--snapshot-only", "--source-rtsp-transport", "udp",
+            ])
+        self.assertEqual(exit_code.exception.code, 2)
+        self.assertIn("Production camera capture requires TCP", errors.getvalue())
 
     def test_runtime_starts_once_and_stops_in_dependency_order(self) -> None:
         events: list[str] = []
@@ -107,6 +123,7 @@ class LiveRuntimeTests(unittest.TestCase):
         self.assertEqual(
             events,
             [
+                "recorder.recover_retention",
                 "recorder.validate",
                 "processor.warm_up",
                 "camera.start",

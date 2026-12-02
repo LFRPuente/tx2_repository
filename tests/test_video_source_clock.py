@@ -60,6 +60,22 @@ class VideoSourceClockTests(unittest.TestCase):
 
         self.assertAlmostEqual(clock.origin(), 1796064898.5)
 
+    def test_encoder_wallclock_is_not_a_verified_camera_reference(self) -> None:
+        clock = ReferenceTimes()
+        data = bytearray(reference())
+        data[9:12] = bytes(3)
+        clock.feed(movie() + data)
+        self.assertIsNone(clock.origin())
+
+    def test_a_later_unverified_reference_invalidates_the_mapping(self) -> None:
+        clock = ReferenceTimes()
+        clock.feed(movie() + reference())
+        self.assertIsNotNone(clock.origin())
+        data = bytearray(reference())
+        data[9:12] = bytes(3)
+        clock.feed(data)
+        self.assertIsNone(clock.origin())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -15,14 +15,23 @@ SESSION_ID = re.compile(r"^[a-f0-9-]{36}$")
 
 
 class LiveMediaGateway:
-    def __init__(self, output_dir: Path, source: str, public_host: str) -> None:
+    def __init__(
+        self,
+        output_dir: Path,
+        source: str,
+        public_host: str,
+        *,
+        presentation: bool = False,
+    ) -> None:
         self.directory = (output_dir / "media_gateway").resolve()
         self.source = source
         self.public_host = public_host
         self.process: subprocess.Popen | None = None
         self.log = None
         self.http = build_opener(ProxyHandler({}))
-        self.base = "http://127.0.0.1:8889/camera/whep"
+        self.presentation = presentation
+        stream = "presentation" if presentation else "camera"
+        self.base = f"http://127.0.0.1:8889/{stream}/whep"
 
     def start(self) -> None:
         binary = self.directory / "mediamtx.exe"
@@ -59,6 +68,13 @@ class LiveMediaGateway:
                 }
             },
         }
+        if self.presentation:
+            configuration["paths"]["camera"]["useAbsoluteTimestamp"] = False
+            # NVENC output timestamps are not the original camera's RTCP clock.
+            configuration["paths"]["presentation"] = {
+                "source": "publisher",
+                "useAbsoluteTimestamp": False,
+            }
         path = self.directory / "mediamtx.json"
         path.write_text(json.dumps(configuration), encoding="utf-8")
         environment = {**os.environ, "MTX_PATHS_CAMERA_SOURCE": self.source}

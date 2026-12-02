@@ -101,6 +101,21 @@ def build_event_key(event: dict[str, Any], endpoint: str, event_node: str) -> st
     return hashlib.sha256(encoded).hexdigest()
 
 
+def build_plc_edge_key(event: dict[str, Any], endpoint: str, event_node: str) -> str:
+    """Identify a new OPC edge independently of how it was delivered."""
+    try:
+        source = datetime.fromisoformat(str(event.get("event_source_timestamp")))
+    except ValueError:
+        return build_event_key(event, endpoint, event_node)
+    if source.tzinfo is None or event.get("event_edge") not in ("rising", "falling"):
+        return build_event_key(event, endpoint, event_node)
+    identity = (
+        "opc-source-edge-v1", endpoint, event_node, event["event_edge"],
+        source.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+    )
+    return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+
+
 def event_uuid(event_key: str) -> str:
     return str(uuid.uuid5(EVENT_NAMESPACE, event_key))
 

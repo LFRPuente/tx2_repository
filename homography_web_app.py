@@ -2947,7 +2947,7 @@ def api_measure_save():
             "img_h": image_height,
             "segments": segments,
             "reference_y": data.get("reference_y"),
-            "reference_offset_in": MEASUREMENT_REFERENCE_OFFSET_IN,
+            "reference_offset_in": load_measurement_calibration()["reference_offset_in"],
             "exclusion_zones": exclusion_zones,
             "exclusion_max_box_overlap": EXCLUSION_ZONE_MAX_BOX_OVERLAP,
             "inch_per_px": inch_per_px,

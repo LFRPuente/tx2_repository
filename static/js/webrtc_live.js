@@ -57,7 +57,7 @@ window.Tx2WebRtcPlayer = class {
     this.video.dataset.transport = "webrtc";
     const frame = (_now, metadata) => {
       if (this.closed) return;
-      const capture = Number.isFinite(metadata.captureTime)
+      const capture = config.absolute_timestamps && Number.isFinite(metadata.captureTime)
         ? performance.timeOrigin + metadata.captureTime : null;
       this.onFrame(capture, metadata);
       this.frameCallback = this.video.requestVideoFrameCallback(frame);

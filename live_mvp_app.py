@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import heapq
 import json
 import math
 import os
@@ -20,7 +21,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -42,11 +43,16 @@ import homography_web_app as vision
 from camera_source_clock import (
     CameraSourceClock,
     EncodedCameraFrame,
+    RtspIngressStats,
     plc_sync_target,
     source_sync_evidence,
     utc_seconds,
 )
 from live_media_gateway import LiveMediaGateway
+from live_presentation import PRESENTATION_RTSP, LivePresentationEncoder
+from live_timed_presentation import SourceTimedPresentation
+from live_isolated_presentation import IsolatedSourceTimedPresentation
+from live_video_timing import LiveEventTimeline
 from torch_cuda_geometry import create_geometry_backend
 from tx2_database import (
     DatabaseRepository,
@@ -54,6 +60,7 @@ from tx2_database import (
     RecordNotFound,
     RevisionConflict,
     build_event_key,
+    build_plc_edge_key,
     build_vision_configuration,
     event_uuid,
     resolve_asset_path,
@@ -90,11 +97,22 @@ DEFAULT_WATCHDOG_NODE = "ns=2;s=ControlLogix.AS20.VisionSystem.VisionWD"
 DEFAULT_EVENT_NODE = "ns=2;s=ControlLogix.AS20.VisionSystem.MeasureLength"
 DEFAULT_PRE_TRIGGER_SECONDS = 2.0
 DEFAULT_MEASUREMENT_DELAY_SECONDS = 0.0
-DEFAULT_MAX_SAVED_EVENTS = 1000
+DEFAULT_MAX_SAVED_EVENTS = 10_000
 MEASUREMENT_MARKER_DURATION_SECONDS = 0.8
 CAMERA_FRAME_STALE_SECONDS = 3.0
 CAMERA_STARTUP_TIMEOUT_SECONDS = 12.0
+CAMERA_RTSP_RETRY_INITIAL_SECONDS = 0.25
+CAMERA_RTSP_RETRY_MAX_SECONDS = 2.0
+CAMERA_RTSP_STALE_GRACE_SECONDS = 1.0
 JSON_WRITE_LOCK = threading.Lock()
+SIDECAR_DB_LOCK = threading.Lock()
+RECENT_EDGE_LIMIT = 4096
+LIVE_DB_HEALTH_LOCK = threading.Lock()
+_live_db_health_cache: tuple[Any, float, dict[str, Any]] | None = None
+
+
+class MeasurementReplayBusy(RuntimeError):
+    """No replay slot became available without delaying a cut indefinitely."""
 
 
 def utc_now() -> str:
@@ -116,6 +134,30 @@ def camera_pixels(item: dict[str, Any]) -> np.ndarray:
         if isinstance(frame, np.ndarray)
         else frame.to_ndarray(format="bgr24", threads=1)
     )
+
+
+def has_repeated_scanline_artifact(image: np.ndarray) -> bool:
+    if image.ndim != 3 or image.shape[0] < 160 or image.shape[1] < 256:
+        return False
+    # Truncated H.264 slices can repeat textured columns for dozens of rows.
+    sample = image[24:-24:8, 24:-24:8].astype(np.int16)
+    repeats = np.zeros(len(sample) - 1, dtype=np.uint8)
+    for tile in np.array_split(sample, 8, axis=1):
+        vertical = np.abs(np.diff(tile, axis=0)).mean(axis=(1, 2))
+        horizontal = np.abs(np.diff(tile, axis=1)).mean(axis=(1, 2))[1:]
+        repeats += (horizontal > 1.8) & (vertical < 0.4 * (horizontal + 0.1))
+    consecutive = 0
+    for repeated in repeats >= 4:
+        consecutive = consecutive + 1 if repeated else 0
+        if consecutive >= 6:
+            return True
+    return False
+
+
+def index_live_sidecar(database, path: Path, output_dir: Path, data: dict[str, Any]) -> str:
+    if isinstance(database, SQLiteDatabaseRepository):
+        return database.sync_sidecar(path, output_dir, data=data)
+    return database.sync_sidecar(path, output_dir)
 
 
 def timestamp_delta_ms(later: Any, earlier: Any) -> float | None:
@@ -218,8 +260,8 @@ def measurement_marker_active(
     return marker_start <= float(sample_monotonic) < marker_end
 
 
-def draw_measurement_perimeter(frame: np.ndarray) -> np.ndarray:
-    marked = frame.copy()
+def draw_measurement_perimeter(frame: np.ndarray, *, copy_image: bool = True) -> np.ndarray:
+    marked = frame.copy() if copy_image else frame
     height, width = marked.shape[:2]
     thickness = max(4, int(round(min(height, width) * 0.012)))
     inset = max(1, thickness // 2)
@@ -327,8 +369,10 @@ def compact_recorder_status(status: dict[str, Any]) -> dict[str, Any]:
         "active_recordings",
         "clip_index",
         "discarded_clip_count",
+        "measurement_decode_paths",
         "failed_recording_count",
         "error",
+        "retention_error",
         "record_seconds",
         "pre_trigger_seconds",
         "snapshot_only",
@@ -792,6 +836,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--video", type=Path, default=DEFAULT_VIDEO)
     parser.add_argument("--camera-ip", default="10.14.115.241")
     parser.add_argument("--rtsp-url", default=os.environ.get("AXIS_RTSP_URL", ""))
+    parser.add_argument("--source-rtsp-transport", choices=("tcp", "udp"), default="tcp")
     parser.add_argument("--codec", choices=("jpeg", "h264"), default="h264")
     parser.add_argument("--camera-resolution", default="2880x2160")
     parser.add_argument(
@@ -823,6 +868,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--capture-fps", type=float, default=30.0)
     parser.add_argument("--live-stream-fps", type=float, default=30.0)
     parser.add_argument("--live-webrtc", action="store_true")
+    parser.add_argument(
+        "--live-presentation-mode", choices=("copy", "nvenc", "nvenc-source-time"), default="copy",
+    )
+    parser.add_argument("--live-presentation-bitrate-mbps", type=float, default=12.0)
     parser.add_argument("--webrtc-public-host", default="10.14.6.84")
     parser.add_argument(
         "--live-rtsp-url",
@@ -930,6 +979,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ):
         if value <= 0 or value > 60:
             parser.error(f"{option} must be greater than zero and no more than 60")
+    if not 0 < args.live_presentation_bitrate_mbps <= 100:
+        parser.error("--live-presentation-bitrate-mbps must be between zero and 100")
+    if args.live_presentation_mode != "copy" and args.source != "rtsp":
+        parser.error("NVENC presentation requires --source rtsp")
+    if args.live_presentation_mode == "nvenc-source-time" and (
+        not source_sync_required(args) or args.codec != "h264"
+    ):
+        parser.error("Source-timed presentation requires H264 snapshot-only camera-source synchronization")
+    if args.source_rtsp_transport == "udp" and (
+        not source_sync_required(args) or args.codec != "h264"
+    ):
+        parser.error("UDP capture requires H264 snapshot-only camera-source synchronization")
     return args
 
 
@@ -976,6 +1037,8 @@ def build_live_rtsp_url(args: argparse.Namespace) -> str:
 
 
 def resolve_live_stream_source(args: argparse.Namespace) -> tuple[str, bool]:
+    if getattr(args, "presentation_rtsp_url", ""):
+        return args.presentation_rtsp_url, True
     if getattr(args, "shared_camera_rtsp_url", ""):
         return args.shared_camera_rtsp_url, True
     if args.source == "rtsp":
@@ -1289,20 +1352,19 @@ class FrameBuffer:
         deadline = time.perf_counter() + timeout
         with self._changed:
             while not stop.is_set():
+                newest = self._frames[-1] if self._frames else {}
                 frames = [
                     f
                     for f in self._frames
                     if f.get("source_clock") == "camera_rtcp_sender_report"
+                    and f.get("source_clock_session") == newest.get("source_clock_session")
+                    and f.get("source_clock_generation") == newest.get("source_clock_generation")
                 ]
                 if frames and float(frames[-1]["source_unix"]) >= target:
-                    generation = frames[-1].get("source_clock_generation")
                     candidates = [
                         f
                         for f in frames
                         if float(f["source_unix"]) <= target
-                        and f.get("source_clock_generation") == generation
-                        and f.get("source_clock_session")
-                        == frames[-1].get("source_clock_session")
                     ]
                     if candidates:
                         return max(
@@ -1330,6 +1392,12 @@ class FrameBuffer:
         with self._lock:
             selected = [item for item in self._frames if int(item["index"]) > int(min_index)]
             return [item.copy() for item in selected]
+
+    def wait_after(self, index: int, stop: threading.Event) -> list[dict[str, Any]]:
+        with self._changed:
+            if not stop.is_set() and (not self._frames or self._frames[-1]["index"] <= index):
+                self._changed.wait(timeout=0.1)
+            return [item.copy() for item in self._frames if item["index"] > index]
 
     def frames_between(
         self,
@@ -1362,11 +1430,54 @@ class FrameBuffer:
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
-            return {
+            data = {
                 "count": len(self._frames),
                 "first_index": int(self._frames[0]["index"]) if self._frames else None,
                 "last_index": int(self._frames[-1]["index"]) if self._frames else None,
             }
+            verified = [
+                f for f in self._frames
+                if f.get("source_clock") == "camera_rtcp_sender_report"
+            ]
+            data["source_verified_count"] = len(verified)
+            if len(verified) > 1:
+                latest = verified[-1]
+                verified = [f for f in verified if (
+                    f.get("source_clock_session"), f.get("source_clock_generation")
+                ) == (
+                    latest.get("source_clock_session"), latest.get("source_clock_generation")
+                )]
+                gaps = [
+                    float(b["source_unix"]) - float(a["source_unix"])
+                    for a, b in zip(verified, verified[1:])
+                ]
+                span = sum(gaps)
+                if span > 0:
+                    data["observed_source_fps"] = round(len(gaps) / span, 2)
+                    data["max_source_gap_ms"] = round(max(gaps) * 1000, 3)
+            return data
+
+    def source_time_diagnostics(self) -> list[dict[str, Any]]:
+        with self._lock:
+            frames = list(self._frames)
+        diagnostics = []
+        for item in frames:
+            frame = item["frame"]
+            packet = frame.packets[-1] if isinstance(frame, EncodedCameraFrame) else None
+            diagnostics.append({
+                "index": int(item["index"]),
+                "received_utc": item.get("utc"),
+                "received_monotonic": item.get("monotonic"),
+                "source_clock": item.get("source_clock"),
+                "source_utc": item.get("source_utc"),
+                "source_unix": item.get("source_unix"),
+                "source_clock_session": item.get("source_clock_session"),
+                "source_clock_generation": item.get("source_clock_generation"),
+                "native_pts_seconds": float(packet.pts * packet.time_base)
+                if packet is not None and packet.pts is not None and packet.time_base
+                else None,
+            })
+        return diagnostics
 
 
 class CameraReader:
@@ -1459,41 +1570,86 @@ class CameraReader:
             return build_rtsp_url(self.args), f"RTSP {self.args.camera_ip}"
         return str(self.args.video), f"Simulated video {self.args.video.name}"
 
-    def _read_source_clock_packets(self, source: str, label: str, frame_index: int) -> int:
+    def _read_source_clock_packets(
+        self, source: str, label: str, frame_index: int,
+        started: float, recovery: dict[str, Any],
+    ) -> int:
         import av
 
         av.logging.set_level(av.logging.PANIC)
         clock = CameraSourceClock()
-        session = file_stamp()
-        with av.open(
-            source,
-            timeout=(8, 3),
-            options={
-                "rtsp_transport": "tcp",
-                "fflags": "nobuffer",
-                "flags": "low_delay",
-                "analyzeduration": "0",
-                "probesize": "32768",
-                "reorder_queue_size": "0",
-                "max_delay": "0",
-            },
-        ) as container:
+        ingress = RtspIngressStats()
+        session = recovery["session"]
+        transport = self.args.source_rtsp_transport
+        options = {
+            "rtsp_transport": transport,
+            "fflags": "nobuffer",
+            "flags": "low_delay",
+            "analyzeduration": "0",
+            "probesize": "32768",
+            "reorder_queue_size": "0",
+            "max_delay": "0",
+        }
+        if transport == "udp":
+            options.update(buffer_size="16777216", reorder_queue_size="512", max_delay="50000")
+        with av.open(source, timeout=(8, 3), options=options) as container:
+            recovery["open_ms"] = round((time.perf_counter() - started) * 1000, 3)
+            self._set_state(rtsp_recovery=recovery.copy())
             codec = container.streams.video[0].codec_context
             packets: list[Any] = []
+            stale_since = None
+            waiting_after_stale = False
             for packet in container.demux(video=0):
                 if self.stop_event.is_set():
                     break
-                clock.observe(packet, time.perf_counter())
+                now_mono = time.perf_counter()
+                ingress.observe(packet, now_mono)
+                clock.observe(packet, now_mono)
+                if packet.is_corrupt:
+                    # Subsequent pictures may depend on the damaged access unit.
+                    packets = []
+                    self._set_state(rtsp_ingress=ingress.record("discarded_corrupt"))
+                    continue
                 if packet.is_keyframe:
                     packets = []
-                if packet.pts is None or (not packets and not packet.is_keyframe):
+                if packet.pts is None:
+                    self._set_state(rtsp_ingress=ingress.record("missing_pts"))
                     continue
+                now_unix = time.time()
+                timing = clock.frame_time(packet, now_unix, now_mono)
+                verified = timing["source_clock"] == "camera_rtcp_sender_report"
+                if timing.get("source_age_ms", 0) > CAMERA_FRAME_STALE_SECONDS * 1000 or (
+                    waiting_after_stale and not verified
+                ):
+                    # Drain a short TCP backlog, without serving it or keeping stale references.
+                    packets = []
+                    waiting_after_stale = True
+                    if stale_since is None:
+                        stale_since = now_mono
+                    self._set_state(
+                        source_clock=timing["source_clock"], source_frame_utc=None,
+                        source_age_ms=timing.get("source_age_ms"),
+                        rtsp_ingress=ingress.record("stale_source"),
+                    )
+                    if now_mono - stale_since >= CAMERA_RTSP_STALE_GRACE_SECONDS:
+                        raise ValueError("Camera source remained stale; reconnecting to the live edge")
+                    continue
+                if verified:
+                    stale_since = None
+                if not packets and not packet.is_keyframe:
+                    self._set_state(rtsp_ingress=ingress.record("awaiting_keyframe"))
+                    continue
+                if recovery["first_keyframe_ms"] is None:
+                    recovery["first_keyframe_ms"] = round((now_mono - started) * 1000, 3)
+                    self._set_state(rtsp_recovery=recovery.copy())
                 packets.append(packet)
                 if len(packets) > 300:
                     packets = []
+                    self._set_state(rtsp_ingress=ingress.record("gop_limit"))
                     continue
-                now_unix, now_mono = time.time(), time.perf_counter()
-                timing = clock.frame_time(packet, now_unix, now_mono)
+                if waiting_after_stale:
+                    ingress.record("stale_recoveries")
+                    waiting_after_stale = False
                 item = {
                     "index": frame_index,
                     "utc": datetime.fromtimestamp(now_unix, timezone.utc).isoformat(
@@ -1508,6 +1664,14 @@ class CameraReader:
                 }
                 self.buffer.append(item)
                 frame_index += 1
+                if (
+                    recovery["first_verified_ms"] is None
+                    and timing["source_clock"] == "camera_rtcp_sender_report"
+                    and not packet.is_corrupt
+                ):
+                    recovery["first_verified_ms"] = round((now_mono - started) * 1000, 3)
+                    recovery["first_verified_source_utc"] = timing["source_utc"]
+                    self._set_state(rtsp_recovery=recovery.copy())
                 self._set_state(
                     connected=True,
                     source_label=label,
@@ -1522,6 +1686,7 @@ class CameraReader:
                     source_clock=timing["source_clock"],
                     source_frame_utc=timing.get("source_utc"),
                     source_age_ms=timing.get("source_age_ms"),
+                    rtsp_ingress=ingress.record("queued"),
                 )
         return frame_index
 
@@ -1659,6 +1824,7 @@ class CameraReader:
 
     def _run(self) -> None:
         frame_index = 0
+        source_retry_seconds = CAMERA_RTSP_RETRY_INITIAL_SECONDS
         while not self.stop_event.is_set():
             source, label = self._resolve_source()
             pending_error = "Connecting to video source..."
@@ -1667,10 +1833,31 @@ class CameraReader:
             self._set_state(connected=False, source_label=label, error=pending_error)
 
             if label.startswith("RTSP") and source_sync_required(self.args):
+                started = time.perf_counter()
+                recovery = dict(
+                    session=file_stamp(), transport=self.args.source_rtsp_transport,
+                    started_utc=utc_now(), open_ms=None,
+                    first_keyframe_ms=None, first_verified_ms=None,
+                )
+                self._set_state(source_clock="unavailable", rtsp_recovery=recovery.copy())
                 try:
-                    frame_index = self._read_source_clock_packets(source, label, frame_index)
+                    frame_index = self._read_source_clock_packets(
+                        source, label, frame_index, started, recovery,
+                    )
+                    if self.stop_event.is_set():
+                        break
+                    raise EOFError("Camera stream ended")
                 except Exception as exc:
+                    if self.stop_event.is_set():
+                        break
                     frame_index = int(self.state.get("frames_read", frame_index))
+                    ready_ms = recovery["first_verified_ms"]
+                    if (
+                        ready_ms is not None
+                        and time.perf_counter() - started - ready_ms / 1000
+                        >= CAMERA_FRAME_STALE_SECONDS
+                    ):
+                        source_retry_seconds = CAMERA_RTSP_RETRY_INITIAL_SECONDS
                     # Native errors can include the authenticated camera URL.
                     detail = re.sub(r"rtsps?://\S+", "[camera]", str(exc))
                     password = getattr(self.args, "camera_password", "")
@@ -1680,8 +1867,18 @@ class CameraReader:
                         connected=False, source_clock="unavailable",
                         error=f"Timestamped NVDEC capture failed ({type(exc).__name__}); retrying",
                         last_capture_error=detail[:300],
+                        last_rtsp_disconnect={
+                            **recovery,
+                            "utc": utc_now(),
+                            "exception": type(exc).__name__,
+                            "retry_seconds": source_retry_seconds,
+                            "last_frame_utc": self.state.get("last_frame_utc"),
+                        },
                     )
-                self.stop_event.wait(1.0)
+                self.stop_event.wait(source_retry_seconds)
+                source_retry_seconds = min(
+                    source_retry_seconds * 2, CAMERA_RTSP_RETRY_MAX_SECONDS,
+                )
                 continue
 
             frame_index, used_nvdec = self._read_nvdec(
@@ -1867,6 +2064,7 @@ class LiveProcessor:
                             "_recording_frame",
                             "_original_jpeg",
                             "_original_overlay",
+                            "_overlay_deferred",
                         )
                     }
                 else:
@@ -1912,9 +2110,13 @@ class LiveProcessor:
             frame = recording_frame.get("frame")
             if not isinstance(frame, np.ndarray):
                 return None
-            frame = frame.copy()
 
-        jpeg = img_to_jpeg(draw_measurement_perimeter(frame), quality=85)
+        if result.get("_overlay_deferred"):
+            frame = draw_original_overlay(frame, result.get("_original_overlay") or {})
+            draw_measurement_perimeter(frame, copy_image=False)
+        else:
+            frame = draw_measurement_perimeter(frame)
+        jpeg = img_to_jpeg(frame, quality=85)
         with self.lock:
             current = self.measurement_result
             if (
@@ -1930,6 +2132,7 @@ class LiveProcessor:
         *,
         include_evidence_images: bool = False,
         measurement_priority: bool = False,
+        render_overlay: bool = True,
     ) -> tuple[dict[str, Any], float]:
         if not isinstance(item["frame"], np.ndarray):
             item = {**item, "frame": camera_pixels(item)}
@@ -1939,12 +2142,13 @@ class LiveProcessor:
             while not measurement_priority and self.measurement_priority.is_set():
                 time.sleep(0.005)
             with self.inference_lock:
-                cache_key = self._cache_key(item)
+                cache_key = (*self._cache_key(item), render_overlay or include_evidence_images)
                 cached = self.result_cache.get(cache_key)
                 if cached is None:
                     result = self._process(
                         item,
                         include_evidence_images=include_evidence_images,
+                        render_overlay=render_overlay,
                     )
                     self._cache_result(cache_key, result)
                     cache_hit = False
@@ -1956,6 +2160,7 @@ class LiveProcessor:
                     cached,
                     item,
                     include_evidence_images=include_evidence_images,
+                    render_overlay=render_overlay,
                 )
             result["processing_cache_hit"] = cache_hit
             duration_ms = round((time.perf_counter() - started) * 1000.0, 1)
@@ -2005,6 +2210,7 @@ class LiveProcessor:
                 item,
                 include_evidence_images=False,
                 measurement_priority=True,
+                render_overlay=not getattr(self.args, "snapshot_only", False),
             )
         finally:
             self.measurement_priority.clear()
@@ -2112,13 +2318,14 @@ class LiveProcessor:
         item: dict[str, Any],
         *,
         include_evidence_images: bool,
+        render_overlay: bool = True,
     ) -> dict[str, Any]:
         started = time.perf_counter()
         result = cached.copy()
         original = item["frame"]
-        original_viz = draw_original_overlay(
-            original,
-            result.get("_original_overlay") or {},
+        original_viz = (
+            draw_original_overlay(original, result.get("_original_overlay") or {})
+            if render_overlay or include_evidence_images else original
         )
         result["_recording_frame"] = {
             "index": int(item["index"]),
@@ -2162,6 +2369,7 @@ class LiveProcessor:
         item: dict[str, Any],
         *,
         include_evidence_images: bool = False,
+        render_overlay: bool = True,
     ) -> dict[str, Any]:
         total_started = time.perf_counter()
         stage_started = total_started
@@ -2223,7 +2431,10 @@ class LiveProcessor:
         measurement = primary["measurement"] if primary else None
         stage_started = time.perf_counter()
         original_overlay = vision.mvp_original_overlay_for_pieces(pieces, calibration, matrix, rect_w)
-        original_viz = draw_original_overlay(original, original_overlay)
+        original_viz = (
+            draw_original_overlay(original, original_overlay)
+            if render_overlay or include_evidence_images else original
+        )
         stage_durations["overlay"] = round(
             (time.perf_counter() - stage_started) * 1000.0,
             2,
@@ -2259,6 +2470,7 @@ class LiveProcessor:
             "homography_backend": self.geometry_backend.homography_name,
             "sobel_backend": self.geometry_backend.sobel_name,
             "_original_overlay": original_overlay,
+            "_overlay_deferred": not (render_overlay or include_evidence_images),
             "_recording_frame": {
                 "index": int(item["index"]),
                 "utc": item["utc"],
@@ -2300,15 +2512,23 @@ class ClipRecorder:
         self.database = database
         self.lock = threading.Lock()
         self.configuration_lock = threading.Lock()
+        self.timeline = LiveEventTimeline()
         self.vision_configuration: dict[str, Any] | None = None
         self.configuration_fingerprint: tuple[tuple[str, int | None, int | None], ...] | None = None
         self.active_recordings: dict[int, float] = {}
         self.clip_index = 0
         self.last_clip: dict[str, Any] | None = None
         self.discarded_clip_count = 0
+        self.measurement_decode_paths: Counter[str] = Counter()
+        self.measurement_pins = threading.BoundedSemaphore(2)
+        self.measurement_replay = threading.BoundedSemaphore(1)
         self.last_discarded_clip: dict[str, Any] | None = None
         self.failed_recordings: deque[dict[str, Any]] = deque(maxlen=20)
         self.error = ""
+        self.retention_error = ""
+        self.retention_catalog: dict[Path, tuple[float, Any]] | None = None
+        self.retention_retry_at = 0.0
+        self.retry_sidecar = None
         self.video_encoder_requested = str(
             getattr(args, "video_encoder", "opencv")
         )
@@ -2322,6 +2542,9 @@ class ClipRecorder:
         self.video_encoder_configured = False
         self.stop_event = threading.Event()
         self.recording_threads: set[threading.Thread] = set()
+        self.recent_edges: OrderedDict[str, None] = OrderedDict()
+        self.active_edge_ids: set[str] = set()
+        self.persisted_edge_ids: set[str] = set()
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -2342,10 +2565,12 @@ class ClipRecorder:
                 "clip_index": self.clip_index,
                 "last_clip": self.last_clip,
                 "discarded_clip_count": self.discarded_clip_count,
+                "measurement_decode_paths": dict(self.measurement_decode_paths),
                 "last_discarded_clip": self.last_discarded_clip,
                 "failed_recording_count": len(self.failed_recordings),
                 "failed_recordings": [failure.copy() for failure in self.failed_recordings],
                 "error": self.error,
+                "retention_error": self.retention_error,
                 "record_seconds": self.args.record_seconds,
                 "pre_trigger_seconds": pre_trigger_seconds,
                 "snapshot_only": bool(
@@ -2379,16 +2604,28 @@ class ClipRecorder:
         event = dict(event)
         event_monotonic = float(event.get("event_read_monotonic") or time.perf_counter())
         event["event_read_monotonic"] = event_monotonic
-        with self.lock:
-            if self.stop_event.is_set():
-                return {}
-
-        event_key = build_event_key(
+        event.setdefault("read_utc", datetime.now(timezone.utc).isoformat(timespec="microseconds"))
+        event_key = build_plc_edge_key(
             event,
             str(getattr(self.args, "plc_endpoint", "")),
             str(getattr(self.args, "event_node", "")),
         )
+        event_id = event_uuid(event_key)
+        with self.lock:
+            if self.stop_event.is_set():
+                return {}
+            if (
+                event_id in self.active_edge_ids
+                or event_id in self.recent_edges
+                or event_id in self.persisted_edge_ids
+            ):
+                return {"event_key": event_key, "duplicate": True}
+            self.active_edge_ids.add(event_id)
         event["event_key"] = event_key
+        self.timeline.update(
+            event_key, event_source_timestamp=event.get("event_source_timestamp"),
+            received_utc=event.get("read_utc"), sync_status="pending",
+        )
         alignment = {"event_key": event_key}
 
         measurement_source = (
@@ -2438,6 +2675,7 @@ class ClipRecorder:
 
         with self.lock:
             if self.stop_event.is_set():
+                self.active_edge_ids.discard(event_id)
                 return alignment
             self.clip_index += 1
             clip_index = self.clip_index
@@ -2455,6 +2693,7 @@ class ClipRecorder:
             with self.lock:
                 self.recording_threads.discard(thread)
                 self.active_recordings.pop(clip_index, None)
+                self.active_edge_ids.discard(event_id)
             raise
         return alignment
 
@@ -2467,6 +2706,11 @@ class ClipRecorder:
         finally:
             with self.lock:
                 self.recording_threads.discard(threading.current_thread())
+                event_id = event_uuid(event["event_key"])
+                self.active_edge_ids.discard(event_id)
+                self.recent_edges[event_id] = None
+                if len(self.recent_edges) > RECENT_EDGE_LIMIT:
+                    self.recent_edges.popitem(last=False)
 
     def stop(self, timeout_seconds: float | None = None) -> None:
         self.stop_event.set()
@@ -2585,24 +2829,36 @@ class ClipRecorder:
         return source
 
     def _persist_snapshot_sidecar(self, path: Path, sidecar: dict[str, Any]) -> None:
+        with SIDECAR_DB_LOCK:
+            self._write_snapshot_sidecar(path, sidecar)
+
+    def _write_snapshot_sidecar(self, path: Path, sidecar: dict[str, Any]) -> None:
         write_json_atomic(path, sidecar)
         if self.database is not None:
             sidecar["db_sync_attempts"] = 1
             sidecar["db_sync_last_attempt_at"] = utc_now()
             try:
-                sidecar["event_id"] = self.database.sync_sidecar(
-                    path, self.args.output_dir
+                sidecar["event_id"] = index_live_sidecar(
+                    self.database, path, self.args.output_dir, sidecar
                 )
                 sidecar["db_sync_status"] = "synced"
                 sidecar["db_sync_backend"] = self.database.backend_name
             except Exception as exc:
                 sidecar["db_sync_status"] = "pending"
                 sidecar["db_sync_error"] = str(exc)
-            write_json_atomic(path, sidecar)
+            try:
+                write_json_atomic(path, sidecar)
+            except OSError:
+                if self.retry_sidecar:
+                    self.retry_sidecar(path)
+                raise
+            if sidecar["db_sync_status"] == "pending" and self.retry_sidecar:
+                self.retry_sidecar(path)
 
     def _reject_snapshot_sync(
         self, clip_index: int, event: dict[str, Any], reason: str
     ) -> None:
+        self.timeline.update(event["event_key"], sync_status="rejected", error=reason)
         day_dir = (
             self.args.output_dir
             / "live_plc_clips"
@@ -2631,17 +2887,51 @@ class ClipRecorder:
                 "status": "rejected",
                 "reason": reason,
                 "physical_cut_verified": False,
+                "buffer_timing": self.buffer.source_time_diagnostics(),
             },
             "db_sync_status": "disabled" if self.database is None else "pending",
         }
         self._persist_snapshot_sidecar(path, sidecar)
-        self._enforce_retention()
+        self._enforce_retention(path, sidecar)
         with self.lock:
             self.error = reason
             self.last_clip = sidecar
             self.failed_recordings.append(
                 {"event": event, "error": reason, "failed_at": sidecar["saved_at"]}
             )
+
+    def _read_snapshot_pixels(self, source, synchronization):
+        native = source["frame"]
+        if not isinstance(native, EncodedCameraFrame):
+            return camera_pixels(source)
+
+        reserved = self.measurement_pins.acquire(blocking=False)
+        pinned = None
+        try:
+            if reserved:
+                pinned = native.pin_decoded()
+            if pinned is not None:
+                with self.lock:
+                    self.measurement_decode_paths["shared_nvdec"] += 1
+                synchronization["decode_path"] = "shared_nvdec"
+                return pinned.to_ndarray(format="bgr24", threads=1)
+        finally:
+            pinned = None
+            if reserved:
+                self.measurement_pins.release()
+
+        timeout = float(getattr(self.args, "measurement_sync_timeout_seconds", 3.0))
+        if not self.measurement_replay.acquire(timeout=timeout):
+            with self.lock:
+                self.measurement_decode_paths["exact_gop_replay_busy"] += 1
+            raise MeasurementReplayBusy("Camera GOP replay busy; kept the original selected frame")
+        try:
+            with self.lock:
+                self.measurement_decode_paths["exact_gop_replay"] += 1
+            synchronization["decode_path"] = "exact_gop_replay"
+            return native.to_ndarray(format="bgr24", threads=1, use_cache=False)
+        finally:
+            self.measurement_replay.release()
 
     def _record_snapshot(self, clip_index: int, event: dict[str, Any]) -> None:
         source = event.pop("_measurement_source", None)
@@ -2655,6 +2945,7 @@ class ClipRecorder:
             )
         )
         measurement_event_id = event_uuid(event_key)
+        target_mono = event_mono
         analysis_dir: Path | None = None
         json_path: Path | None = None
         try:
@@ -2676,14 +2967,13 @@ class ClipRecorder:
                         target,
                         float(self.args.measurement_sync_tolerance_ms),
                     )
+                    target_mono = event_mono + (target - utc_seconds(event["read_utc"]))
                     source = {
                         **source,
                         "received_utc": source["utc"],
                         "received_monotonic": source["monotonic"],
                         "utc": source["source_utc"],
-                        "monotonic": event_mono
-                        + float(source["source_unix"])
-                        - utc_seconds(event["read_utc"]),
+                        "monotonic": target_mono + (float(source["source_unix"]) - target),
                     }
                     event.update(
                         measurement_frame_index=int(source["index"]),
@@ -2696,7 +2986,7 @@ class ClipRecorder:
                     return
             source_mono = float(source["monotonic"]) if source is not None else None
             if source_mono is None or (
-                event_mono - source_mono > CAMERA_FRAME_STALE_SECONDS
+                target_mono - source_mono > CAMERA_FRAME_STALE_SECONDS
             ):
                 discarded = {
                     "clip_index": clip_index,
@@ -2715,7 +3005,11 @@ class ClipRecorder:
             if self.processor is None:
                 raise RuntimeError("Vision processing is unavailable.")
             try:
-                source = {**source, "frame": camera_pixels(source)}
+                pixels = self._read_snapshot_pixels(source, synchronization)
+                source = {**source, "frame": pixels}
+            except MeasurementReplayBusy as exc:
+                self._reject_snapshot_sync(clip_index, event, str(exc))
+                return
             except (ValueError, RuntimeError, OSError) as exc:
                 if not source_sync_required(self.args):
                     raise
@@ -2725,6 +3019,25 @@ class ClipRecorder:
                     f"Camera frame decoding failed ({type(exc).__name__})",
                 )
                 return
+
+            if synchronization["status"] == "source_time_matched":
+                if has_repeated_scanline_artifact(pixels):
+                    self._reject_snapshot_sync(
+                        clip_index, event, "Camera frame contains repeated scanline artifacts",
+                    )
+                    return
+                self.timeline.update(
+                    event_key, sync_status="selected", event_source_unix=target,
+                    frame_source_unix=source["source_unix"],
+                    frame_source_utc=source["source_utc"], frame_index=source["index"],
+                    measurement_sync=synchronization,
+                )
+            offset_ms = (
+                synchronization["source_to_plc_ms"]
+                if synchronization["status"] == "source_time_matched"
+                else round((source_mono - target_mono) * 1000.0, 1)
+            )
+            offset_seconds = offset_ms / 1000.0
 
             process_measurement = getattr(
                 self.processor,
@@ -2753,11 +3066,14 @@ class ClipRecorder:
                     event.get("read_utc"),
                     event.get("event_source_timestamp"),
                 ),
-                measurement_frame_offset_ms=round(
-                    (source_mono - event_mono) * 1000.0,
-                    1,
+                measurement_frame_offset_ms=offset_ms,
+                measurement_frame_offset_basis=(
+                    "camera_source_to_plc_opc_sample"
+                    if synchronization["status"] == "source_time_matched"
+                    else "application_receipt_only"
                 ),
             )
+            self.timeline.update(event_key, sync_status="complete", result=compact_live_result(result))
             publish_measurement = getattr(
                 self.processor,
                 "publish_measurement_result",
@@ -2765,22 +3081,6 @@ class ClipRecorder:
             )
             if callable(publish_measurement):
                 publish_measurement(result)
-
-            if not snapshots_contain_piece([result]):
-                discarded = {
-                    "clip_index": clip_index,
-                    "discarded_at": utc_now(),
-                    "event_id": measurement_event_id,
-                    "event": clean_value(event),
-                    "reason": "no_piece_detected",
-                    "processing_mode": "plc_triggered_snapshot",
-                    "processed_source_frame_count": 1,
-                    "processing_snapshot_count": 0,
-                }
-                with self.lock:
-                    self.discarded_clip_count += 1
-                    self.last_discarded_clip = discarded
-                return
 
             recording_frame = result.get("_recording_frame")
             if not isinstance(recording_frame, dict) or not isinstance(
@@ -2804,7 +3104,13 @@ class ClipRecorder:
             json_path = day_dir / f"{base}.json"
             image_name = "analysis_000_original_overlay.jpg"
             image_path = analysis_dir / image_name
-            evidence_frame = draw_measurement_perimeter(recording_frame["frame"])
+            if result.get("_overlay_deferred"):
+                evidence_frame = draw_original_overlay(
+                    recording_frame["frame"], result.get("_original_overlay") or {}
+                )
+                draw_measurement_perimeter(evidence_frame, copy_image=False)
+            else:
+                evidence_frame = draw_measurement_perimeter(recording_frame["frame"])
             if not cv2.imwrite(
                 str(image_path),
                 evidence_frame,
@@ -2822,6 +3128,7 @@ class ClipRecorder:
                     "_recording_frame",
                     "_original_jpeg",
                     "_original_overlay",
+                    "_overlay_deferred",
                 )
             }
             snapshot.update(
@@ -2829,7 +3136,7 @@ class ClipRecorder:
                 processing_duration_ms=clean_value(duration_ms),
                 measurement_event_frame=True,
                 measurement_source_frame_monotonic=source_mono,
-                measurement_source_frame_offset_seconds=source_mono - event_mono,
+                measurement_source_frame_offset_seconds=offset_seconds,
                 frame_monotonic=source_mono,
                 original_overlay_path=str(image_path),
                 original_overlay_file=image_name,
@@ -2852,18 +3159,16 @@ class ClipRecorder:
                 "processing_mode": "plc_triggered_snapshot",
                 "snapshot_only": True,
                 "measurement_sync": synchronization,
-                "stop_reason": "snapshot_only",
+                "stop_reason": (
+                    "snapshot_only" if snapshots_contain_piece([result]) else "no_piece_detected"
+                ),
                 "record_seconds": 0.0,
                 "pre_trigger_seconds": 0.0,
                 "post_trigger_seconds": 0.0,
                 "measurement_delay_seconds": 0.0,
-                "measurement_target_monotonic": event_mono,
-                "measurement_actual_offset_seconds": (
-                    synchronization["source_to_plc_ms"] / 1000.0
-                    if synchronization["status"] == "source_time_matched"
-                    else source_mono - event_mono
-                ),
-                "measurement_source_frame_offset_seconds": source_mono - event_mono,
+                "measurement_target_monotonic": target_mono,
+                "measurement_actual_offset_seconds": offset_seconds,
+                "measurement_source_frame_offset_seconds": offset_seconds,
                 "measurement_event_frame_processed": True,
                 "event_frame_processing_error": "",
                 "measurement_snapshot_utc": source.get("utc"),
@@ -2888,15 +3193,15 @@ class ClipRecorder:
                 "db_sync_last_attempt_at": None,
             }
             self._persist_snapshot_sidecar(json_path, sidecar)
-            self._enforce_retention()
+            self._enforce_retention(json_path, sidecar)
             with self.lock:
                 self.last_clip = sidecar
                 self.error = ""
         except Exception as exc:
-            delete_clip_paths(
-                self.args.output_dir,
-                [analysis_dir, json_path],
-            )
+            # A published sidecar can already have a committed database row.
+            if json_path is None or not json_path.exists():
+                delete_clip_paths(self.args.output_dir, [analysis_dir])
+            self.timeline.update(event_key, sync_status="processing_error", error=type(exc).__name__)
             failure = {
                 "clip_index": clip_index,
                 "failed_at": utc_now(),
@@ -3595,8 +3900,12 @@ class ClipRecorder:
                 except Exception as exc:
                     sidecar["db_sync_status"] = "pending"
                     sidecar["db_sync_error"] = str(exc)
-                    write_json_atomic(json_path, sidecar)
-            self._enforce_retention()
+                    try:
+                        write_json_atomic(json_path, sidecar)
+                    finally:
+                        if self.retry_sidecar:
+                            self.retry_sidecar(json_path)
+            self._enforce_retention(json_path, sidecar)
             with self.lock:
                 self.last_clip = sidecar
         except Exception as exc:
@@ -3650,30 +3959,125 @@ class ClipRecorder:
             with self.lock:
                 self.active_recordings.pop(clip_index, None)
 
-    def _enforce_retention(self) -> None:
-        max_clips = max(1, int(self.args.max_clips or DEFAULT_MAX_SAVED_EVENTS))
-        valid_sidecars: list[tuple[Path, dict[str, Any]]] = []
-        for json_path in clip_sidecars(self.args.output_dir):
-            try:
-                data = json.loads(json_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                delete_clip_artifacts(self.args.output_dir, json_path)
-                continue
-            valid_sidecars.append((json_path, data))
+    def _enforce_retention(
+        self, path: Path | None = None, sidecar: dict[str, Any] | None = None
+    ) -> None:
+        with SIDECAR_DB_LOCK:
+            if path is None or (
+                self.retention_catalog is None and time.monotonic() >= self.retention_retry_at
+            ):
+                self._load_retention_catalog()
+            elif self.retention_catalog is not None and sidecar is not None:
+                self.retention_catalog[path] = self._retention_metadata(path, sidecar)
+            if self.retention_catalog is not None:
+                self._expire_saved_events(self.retention_catalog)
 
-        for json_path, data in valid_sidecars[max_clips:]:
-            if self.database is not None:
+    def recover_interrupted_retention(self) -> None:
+        for retiring in clips_root(self.args.output_dir).rglob("*.json.expiring"):
+            if not path_is_inside(retiring, clips_root(self.args.output_dir)):
+                continue
+            try:
+                data = json.loads(retiring.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or not data:
+                    raise ValueError("Expected a nonempty event object")
+                self._finish_expiration(retiring, data)
+            except (OSError, ValueError) as exc:
+                self.retention_error = f"Could not recover {retiring.name}: {type(exc).__name__}"
+
+    @staticmethod
+    def _retention_metadata(path: Path, data: dict[str, Any]) -> tuple[float, Any]:
+        saved_at = data.get("saved_at")
+        return (utc_seconds(saved_at) if saved_at else path.stat().st_mtime, data.get("event_id"))
+
+    def _read_retention_sidecar(self, path: Path) -> dict[str, Any]:
+        if not path_is_inside(path, clips_root(self.args.output_dir)):
+            raise ValueError("Sidecar is outside the history directory")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not data:
+            raise ValueError("Expected a nonempty event object")
+        return data
+
+    def _load_retention_catalog(self) -> None:
+        catalog = {}
+        for path in clip_sidecars(self.args.output_dir):
+            try:
+                catalog[path] = self._retention_metadata(path, self._read_retention_sidecar(path))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as exc:
+                self.retention_catalog = None
+                self.retention_retry_at = time.monotonic() + 60
+                self.retention_error = f"Retention suspended: {path.name}: {type(exc).__name__}"
+                return
+        self.retention_catalog = catalog
+
+    def _expire_saved_events(self, catalog: dict[Path, tuple[float, Any]]) -> None:
+        self.retention_error = ""
+        over_limit = len(catalog) - max(1, int(self.args.max_clips or DEFAULT_MAX_SAVED_EVENTS))
+        if over_limit <= 0:
+            return
+        occurrences = Counter(event_id for _, event_id in catalog.values() if isinstance(event_id, str))
+        candidates = heapq.nsmallest(over_limit, catalog, key=lambda path: (catalog[path][0], path))
+        for json_path in candidates:
+            # Do not delete an indexed event unless its original sidecar still authorizes it.
+            try:
+                data = self._read_retention_sidecar(json_path)
+                metadata = self._retention_metadata(json_path, data)
+                if metadata != catalog[json_path]:
+                    raise ValueError("Sidecar changed since it was indexed")
+            except FileNotFoundError:
+                catalog.pop(json_path)
+                continue
+            except (OSError, ValueError) as exc:
+                self.retention_catalog = None
+                self.retention_retry_at = time.monotonic() + 60
+                self.retention_error = f"Retention suspended: {json_path.name}: {type(exc).__name__}"
+                return
+            _, event_id = metadata
+            if event_id is not None and not isinstance(event_id, str):
+                self.retention_error = f"Retention skipped invalid event ID in {json_path.name}"
+                continue
+            if event_id and occurrences[event_id] > 1:
+                self.retention_error = f"Retention skipped duplicate event ID in {json_path.name}"
+                continue
+            if self.database is not None and data.get("db_sync_status") in ("pending", "recording"):
+                continue
+            retiring = json_path.with_suffix(".json.expiring")
+            try:
+                # Remove it from the importer's view before deleting the indexed row.
+                if retiring.exists():
+                    raise FileExistsError("Interrupted retention must be recovered first")
+                json_path.rename(retiring)
+            except OSError as exc:
+                self.retention_error = f"Could not stage expired event {json_path.name}: {exc}"
+                continue
+            self._finish_expiration(retiring, data)
+            if not json_path.exists():
+                catalog.pop(json_path)
+
+    def _finish_expiration(self, retiring: Path, data: dict[str, Any]) -> None:
+        try:
+            if self.database is not None and data.get("event_id"):
+                self.database.delete_measurement_event(str(data["event_id"]))
+        except Exception as exc:
+            original = retiring.with_suffix("")
+            if not original.exists():
                 try:
-                    event_id = data.get("event_id")
-                    if event_id:
-                        self.database.delete_measurement_event(str(event_id))
-                except Exception as exc:
-                    with self.lock:
-                        self.error = (
-                            f"Could not remove retained database event "
-                            f"{data.get('event_id')}: {exc}"
-                        )
-            delete_clip_artifacts(self.args.output_dir, json_path)
+                    retiring.rename(original)
+                except OSError as restore_error:
+                    self.retention_error = f"Could not restore {original.name}: {restore_error}"
+                    return
+            self.retention_error = f"Could not expire event {original.name}: {exc}"
+            return
+        errors = delete_clip_paths(
+            self.args.output_dir,
+            [Path(data[key]) for key in ("video_path", "raw_video_path", "analysis_dir")
+             if isinstance(data.get(key), str) and data[key]],
+        )
+        if not errors:
+            errors = delete_clip_paths(self.args.output_dir, [retiring])
+        if errors:
+            self.retention_error = "; ".join(errors)
 
 
 class DatabaseReconciler:
@@ -3691,6 +4095,7 @@ class DatabaseReconciler:
             daemon=True,
         )
         self.lock = threading.Lock()
+        self.retry_paths: set[Path] = set()
         self.vision_configuration = build_vision_configuration(args, ROOT)
         self.state: dict[str, Any] = {
             "running": False,
@@ -3718,6 +4123,16 @@ class DatabaseReconciler:
         with self.lock:
             self.state.update(updates)
 
+    def enqueue(self, path: Path) -> None:
+        with self.lock:
+            self.retry_paths.add(path)
+
+    def retry_pending(self) -> None:
+        with self.lock:
+            pending, self.retry_paths = self.retry_paths, set()
+        if pending:
+            self._sync_paths(pending)
+
     def _enrich_sidecar(self, data: dict[str, Any]) -> dict[str, Any]:
         event = data.get("event") if isinstance(data.get("event"), dict) else {}
         plc_endpoint = str(data.get("plc_endpoint") or self.args.plc_endpoint)
@@ -3736,7 +4151,11 @@ class DatabaseReconciler:
         return data
 
     def sync_once(self) -> None:
+        if not clips_root(self.args.output_dir).is_dir():
+            self._set_state(running=False, last_run_utc=utc_now(), last_error="History sidecar directory is unavailable")
+            return
         pending_paths = []
+        last_error = ""
         backend = self.database.backend_name
         all_event_ids = getattr(
             self.database,
@@ -3747,9 +4166,10 @@ class DatabaseReconciler:
         for path in clip_sidecars(self.args.output_dir):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError):
+            except (OSError, ValueError) as exc:
+                last_error = f"Could not read {path.name}: {type(exc).__name__}"
                 data = None
-            if data and (
+            if isinstance(data, dict) and data and (
                 data.get("db_sync_status") == "pending"
                 or data.get("db_sync_backend") != backend
                 or (
@@ -3759,73 +4179,69 @@ class DatabaseReconciler:
                 )
             ):
                 pending_paths.append(path)
+        self._sync_paths(pending_paths, last_error)
+
+    def _sync_paths(self, pending_paths, last_error: str = "") -> None:
         self._set_state(running=True, pending=len(pending_paths), last_run_utc=utc_now())
         synced = 0
         failed = 0
-        last_error = ""
+        backend = self.database.backend_name
         for path in pending_paths:
             if self.stop_event.is_set():
                 break
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                data = None
-            if not data:
-                continue
-            data = self._enrich_sidecar(data)
-            data["db_sync_attempts"] = int(data.get("db_sync_attempts") or 0) + 1
-            data["db_sync_last_attempt_at"] = utc_now()
-            data["db_sync_status"] = "pending"
-            data["db_sync_error"] = ""
-            write_json_atomic(path, data)
-            try:
-                actual_event_id = self.database.sync_sidecar(path, self.args.output_dir)
-                if actual_event_id != data.get("event_id"):
-                    data["event_id"] = actual_event_id
-                    write_json_atomic(path, data)
-                    self.database.sync_sidecar(path, self.args.output_dir)
-                data["db_sync_status"] = "synced"
-                data["db_sync_backend"] = backend
-                data["db_sync_error"] = ""
-                write_json_atomic(path, data)
-                synced += 1
-            except Exception as exc:
-                data["db_sync_status"] = "pending"
-                data["db_sync_error"] = str(exc)
-                last_error = str(exc)
-                failed += 1
-                write_json_atomic(path, data)
-        pruned = 0
-        if callable(all_event_ids):
-            retained_event_ids: set[str] = set()
-            can_prune = True
-            for path in clip_sidecars(self.args.output_dir):
+            with SIDECAR_DB_LOCK:
                 try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, UnicodeError, json.JSONDecodeError):
-                    can_prune = False
-                    break
-                event_id = data.get("event_id")
-                if event_id:
-                    retained_event_ids.add(str(event_id))
-            if can_prune:
-                for stale_event_id in all_event_ids() - retained_event_ids:
-                    self.database.delete_measurement_event(stale_event_id)
-                    pruned += 1
+                    synced += self._sync_pending_sidecar(path, backend)
+                except (OSError, ValueError, DatabaseUnavailable) as exc:
+                    last_error = str(exc)
+                    failed += 1
+                    self.enqueue(path)
         self._set_state(
             running=False,
-            pending=max(0, len(pending_paths) - synced),
+            pending=len(self.retry_paths),
             synced=int(self.state.get("synced") or 0) + synced,
             failed=int(self.state.get("failed") or 0) + failed,
-            pruned=int(self.state.get("pruned") or 0) + pruned,
             last_error=last_error,
         )
 
+    def _sync_pending_sidecar(self, path: Path, backend: str) -> int:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return 0
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid history sidecar: {path.name}")
+        if data.get("db_sync_status") == "synced" and data.get("db_sync_backend") == backend:
+            event_id = data.get("event_id")
+            if event_id and self.database.get_measurement_event(str(event_id)) is not None:
+                return 0
+        data = self._enrich_sidecar(data)
+        data["db_sync_attempts"] = int(data.get("db_sync_attempts") or 0) + 1
+        data["db_sync_last_attempt_at"] = utc_now()
+        data["db_sync_status"] = "pending"
+        data["db_sync_error"] = ""
+        write_json_atomic(path, data)
+        try:
+            actual_event_id = index_live_sidecar(self.database, path, self.args.output_dir, data)
+        except Exception as exc:
+            data["db_sync_error"] = str(exc)
+            write_json_atomic(path, data)
+            raise DatabaseUnavailable(str(exc)) from exc
+        data["event_id"] = actual_event_id
+        data["db_sync_status"] = "synced"
+        data["db_sync_backend"] = backend
+        write_json_atomic(path, data)
+        return 1
+
     def _run(self) -> None:
         delay = max(2.0, float(getattr(self.args, "db_retry_seconds", 15.0)))
+        bootstrapped = False
         while not self.stop_event.is_set():
             try:
-                self.sync_once()
+                if not bootstrapped:
+                    self.sync_once()
+                    bootstrapped = True
+                self.retry_pending()
             except Exception as exc:
                 self._set_state(running=False, last_error=str(exc), last_run_utc=utc_now())
             self.stop_event.wait(delay)
@@ -3878,18 +4294,23 @@ class PLCMonitor:
                 self._set_state(connected=False, error=str(exc))
                 time.sleep(2.0)
 
-    async def _read_node(self, client: Any, node_id: str) -> dict[str, Any]:
-        node = client.get_node(node_id)
-        data_value = await node.read_data_value()
-        return {
-            "node_id": node_id,
-            "status": str(data_value.StatusCode),
-            "value": clean_value(data_value.Value.Value),
-            "source_timestamp": clean_value(data_value.SourceTimestamp),
-            "server_timestamp": clean_value(data_value.ServerTimestamp),
-            "read_utc": utc_now(),
-            "read_monotonic": time.perf_counter(),
-        }
+    async def _read_samples(self, client: Any, nodes: tuple) -> tuple[dict, dict]:
+        values = await client.read_attributes(nodes)
+        received_utc, received_mono = utc_now(), time.perf_counter()
+        return tuple(
+            {
+                "node_id": node_id,
+                "status": str(value.StatusCode),
+                "value": clean_value(value.Value.Value),
+                "source_timestamp": clean_value(value.SourceTimestamp),
+                "server_timestamp": clean_value(value.ServerTimestamp),
+                "read_utc": received_utc,
+                "read_monotonic": received_mono,
+            }
+            for node_id, value in zip(
+                (self.args.watchdog_node, self.args.event_node), values, strict=True
+            )
+        )
 
     async def _monitor_once(self) -> None:
         from asyncua import Client
@@ -3898,14 +4319,27 @@ class PLCMonitor:
         previous_event: Any = None
         async with Client(url=self.args.plc_endpoint, timeout=self.args.plc_timeout) as client:
             self._set_state(connected=True, error="")
+            nodes = (
+                client.get_node(self.args.watchdog_node),
+                client.get_node(self.args.event_node),
+            )
             while not self.stop_event.is_set():
-                watchdog = await self._read_node(client, self.args.watchdog_node)
+                watchdog, event = await self._read_samples(client, nodes)
                 watchdog_value = watchdog.get("value")
-                if watchdog_value != previous_watchdog:
-                    event = await self._read_node(client, self.args.event_node)
+                good = event["status"] == "StatusCode(value=0)"
+                updates = {
+                    "connected": good,
+                    "error": "" if good else "PLC event sample quality is not Good",
+                    "watchdog_ticks": int(self.state.get("watchdog_ticks", 0))
+                    + int(watchdog_value != previous_watchdog),
+                    "last_watchdog": watchdog,
+                    "last_event": event,
+                    "last_read_utc": event["read_utc"],
+                }
+                if good:
                     edge = event_edge(previous_event, event.get("value"))
                     row = {
-                        "read_utc": utc_now(),
+                        "read_utc": event["read_utc"],
                         "watchdog_value": watchdog_value,
                         "watchdog_source_timestamp": watchdog.get("source_timestamp"),
                         "watchdog_status": watchdog.get("status"),
@@ -3917,21 +4351,17 @@ class PLCMonitor:
                         "event_status": event.get("status"),
                         "event_edge": edge,
                     }
-                    updates = {
-                        "connected": True,
-                        "error": "",
-                        "watchdog_ticks": int(self.state.get("watchdog_ticks", 0)) + 1,
-                        "last_watchdog": watchdog,
-                        "last_event": event,
-                        "last_read_utc": row["read_utc"],
-                    }
                     if edge_matches(self.args.plc_edge, edge):
-                        updates["events_found"] = int(self.state.get("events_found", 0)) + 1
-                        row.update(self.recorder.start_event_clip(row))
-                        updates["last_trigger"] = row
-                    self._set_state(**updates)
-                    previous_watchdog = watchdog_value
+                        alignment = self.recorder.start_event_clip(row)
+                        if not alignment.get("duplicate"):
+                            updates["events_found"] = int(self.state.get("events_found", 0)) + 1
+                            row.update(alignment)
+                            updates["last_trigger"] = row
                     previous_event = event.get("value")
+                else:
+                    previous_event = None
+                self._set_state(**updates)
+                previous_watchdog = watchdog_value
                 await asyncio.sleep(float(self.args.plc_poll_interval))
 
 
@@ -3946,6 +4376,7 @@ class LiveMvpRuntime:
         self.database: DatabaseRepository | SQLiteDatabaseRepository | None = None
         self.reconciler: DatabaseReconciler | None = None
         self.media_gateway: LiveMediaGateway | None = None
+        self.presentation: LivePresentationEncoder | SourceTimedPresentation | None = None
         self.started = False
         self._lifecycle_lock = threading.Lock()
 
@@ -3977,7 +4408,7 @@ class LiveMvpRuntime:
                 max(
                     8,
                     float(self.args.buffer_seconds)
-                    * max(1.0, float(self.args.record_fps)),
+                    * max(1.0, float(self.args.capture_fps if source_sync_required(self.args) else self.args.record_fps)),
                 )
             ),
             buffer_limit,
@@ -3991,6 +4422,9 @@ class LiveMvpRuntime:
             self.processor,
             self.database,
         )
+        if isinstance(self.database, SQLiteDatabaseRepository):
+            self.recorder.persisted_edge_ids = self.database.all_measurement_event_ids()
+        self.recorder.recover_interrupted_retention()
         self.recorder.validate_configuration()
         self.plc = PLCMonitor(self.args, self.recorder)
         self.reconciler = (
@@ -3998,6 +4432,8 @@ class LiveMvpRuntime:
             if self.database is not None
             else None
         )
+        if self.reconciler is not None:
+            self.recorder.retry_sidecar = self.reconciler.enqueue
 
     def start(self) -> None:
         with self._lifecycle_lock:
@@ -4007,17 +4443,45 @@ class LiveMvpRuntime:
                 raise RuntimeError("A stopped Live MVP runtime cannot be restarted")
             try:
                 self._initialize()
-                if getattr(self.args, "live_webrtc", False):
+                gpu_preview = (
+                    getattr(self.args, "live_presentation_mode", "copy") == "nvenc"
+                )
+                timed_preview = getattr(self.args, "live_presentation_mode", "copy") == "nvenc-source-time"
+                if (getattr(self.args, "live_webrtc", False) and not timed_preview) or gpu_preview:
                     self.media_gateway = LiveMediaGateway(
-                        self.args.output_dir, build_live_rtsp_url(self.args), self.args.webrtc_public_host,
+                        self.args.output_dir,
+                        build_live_rtsp_url(self.args),
+                        self.args.webrtc_public_host,
+                        presentation=gpu_preview,
                     )
                     self.media_gateway.start()
-                    if build_rtsp_url(self.args) == build_live_rtsp_url(self.args):
+                    if not gpu_preview and build_rtsp_url(self.args) == build_live_rtsp_url(self.args):
                         self.args.shared_camera_rtsp_url = "rtsp://127.0.0.1:8554/camera"
+                if gpu_preview:
+                    self.presentation = LivePresentationEncoder(
+                        self.args.output_dir,
+                        bundled_ffmpeg_executable(),
+                        self.args.camera_resolution,
+                        self.args.live_stream_fps,
+                        self.args.live_presentation_bitrate_mbps,
+                    )
+                    self.args.presentation_rtsp_url = PRESENTATION_RTSP
+                    self.presentation.start()
                 warm_up = getattr(self.processor, "warm_up", None)
                 if callable(warm_up):
                     warm_up()
                 self.camera.start()
+                if timed_preview:
+                    presentation_type = (
+                        IsolatedSourceTimedPresentation
+                        if getattr(self.args, "isolate_source_presentation", False)
+                        else SourceTimedPresentation
+                    )
+                    self.presentation = presentation_type(
+                        self.buffer, self.args.camera_resolution, self.args.live_stream_fps,
+                        self.args.live_presentation_bitrate_mbps,
+                    )
+                    self.presentation.start()
                 self.plc.start()
                 if self.reconciler is not None:
                     self.reconciler.start()
@@ -4033,6 +4497,7 @@ class LiveMvpRuntime:
             ("PLC", self.plc),
             ("recorder", self.recorder),
             ("camera", self.camera),
+            ("GPU presentation", self.presentation),
             ("WebRTC relay", self.media_gateway),
         )
         for name, component in components:
@@ -4326,25 +4791,6 @@ def database_event_detail(event_id: str) -> dict[str, Any] | None:
     return clean_value(event)
 
 
-def delete_clip_artifacts(output_dir: Path, json_path: Path) -> None:
-    data = read_clip_sidecar(json_path, include_snapshots=False) or {}
-    candidates: list[Path] = [json_path]
-    for key in ("video_path", "raw_video_path", "analysis_dir"):
-        value = data.get(key)
-        if value:
-            candidates.append(Path(value))
-    if not data:
-        base = json_path.parent / json_path.stem
-        candidates.extend(
-            [
-                base.with_suffix(".mp4"),
-                json_path.parent / f"{json_path.stem}_raw.mp4",
-                json_path.parent / f"{json_path.stem}_analysis",
-            ]
-        )
-    delete_clip_paths(output_dir, candidates)
-
-
 @app.route("/")
 def index():
     return render_template("live.html")
@@ -4364,7 +4810,7 @@ def history_clip(clip_id: str):
 def api_live_status():
     summary = request.args.get("summary", "").strip().lower() in ("1", "true", "yes")
     database_status = (
-        _database.health().as_dict()
+        live_database_health(_database)
         if _database is not None
         else {
             "enabled": False,
@@ -4385,9 +4831,17 @@ def api_live_status():
         live_stream={
             "codec": "h264",
             "transport": "fragmented_mp4",
-            "encoding": "camera_h264_copy",
+            "encoding": (
+                "nvidia_nvdec_nvenc"
+                if getattr(_runtime, "presentation", None)
+                else "camera_h264_copy"
+            ),
             "fps": float(_args.live_stream_fps),
             "resolution": str(_args.camera_resolution),
+            "presentation": (
+                _runtime.presentation.snapshot()
+                if getattr(_runtime, "presentation", None) else None
+            ),
         },
         plc=plc_status_with_signal_state(_plc.snapshot()),
         recorder=(
@@ -4398,6 +4852,18 @@ def api_live_status():
         database=database_status,
         reconciler=_reconciler.snapshot() if _reconciler is not None else None,
     )
+
+
+def live_database_health(database) -> dict[str, Any]:
+    global _live_db_health_cache
+    with LIVE_DB_HEALTH_LOCK:
+        cached = _live_db_health_cache
+        if cached is not None and cached[0] is database and time.monotonic() - cached[1] < 2:
+            return cached[2]
+    health = database.health().as_dict()
+    with LIVE_DB_HEALTH_LOCK:
+        _live_db_health_cache = (database, time.monotonic(), health)
+    return health
 
 
 @app.route("/api/health")
@@ -4422,6 +4888,13 @@ def api_health():
         and not recorder.get("video_encoder_error"),
         "database": bool(database and database.get("ok")),
     }
+    presentation = getattr(runtime, "presentation", None)
+    if presentation is not None:
+        state = presentation.snapshot()
+        checks["presentation"] = bool(state["ready"] or (
+            state.get("idle") and state.get("running")
+            and (state.get("decoder_ready") or state.get("worker_isolated"))
+        ))
     healthy = all(checks.values())
     return jsonify(
         status="ok" if healthy else "degraded",
@@ -4434,7 +4907,34 @@ def api_health():
 def api_live_webrtc_config():
     gateway = getattr(_runtime, "media_gateway", None)
     enabled = bool(gateway and gateway.process and gateway.process.poll() is None)
-    return jsonify(enabled=enabled, absolute_timestamps=True, default_transport="mp4")
+    return jsonify(
+        enabled=enabled,
+        absolute_timestamps=not bool(getattr(_runtime, "presentation", None)),
+        default_transport="mp4",
+    )
+
+
+@app.get("/api/live/presentation/config")
+def api_live_presentation_config():
+    encoder = getattr(_runtime, "presentation", None)
+    if encoder is None:
+        return jsonify(
+            mime_type='video/mp4; codecs="avc1.640033"',
+            append_bytes=524288, mode="copy",
+        )
+    timed = isinstance(encoder, (SourceTimedPresentation, IsolatedSourceTimedPresentation))
+    if timed and request.args.get("client_id"):
+        if not encoder.hub.request(_live_stream_client_id()):
+            return jsonify(error="Live client limit reached"), 503
+    status = encoder.snapshot()
+    if not status["ready"]:
+        return jsonify(error="GPU presentation is reconnecting"), 503
+    return jsonify(
+        mime_type=status["mime_type"], append_bytes=65536,
+        mode="nvenc-source-time" if timed else "nvenc",
+        source_clock_verified=status.get("source_clock_verified", False),
+        session_id=status.get("session_id"),
+    )
 
 
 @app.post("/api/live/webrtc/offer")
@@ -4542,12 +5042,19 @@ def _unregister_live_stream_process(
 @app.post("/api/live/heartbeat")
 def api_live_heartbeat():
     client_id = _live_stream_client_id()
+    presentation = getattr(_runtime, "presentation", None)
+    if isinstance(presentation, (SourceTimedPresentation, IsolatedSourceTimedPresentation)):
+        return ("", 204 if presentation.hub.touch(client_id) else 404)
     return ("", 204 if _touch_live_stream_client(client_id) else 404)
 
 
 @app.post("/api/live/disconnect")
 def api_live_disconnect():
     client_id = _live_stream_client_id()
+    presentation = getattr(_runtime, "presentation", None)
+    if isinstance(presentation, (SourceTimedPresentation, IsolatedSourceTimedPresentation)):
+        presentation.hub.disconnect(client_id)
+        return "", 204
     with _live_stream_clients_lock:
         client = _live_stream_clients.pop(client_id, None)
     if client is not None:
@@ -4562,6 +5069,29 @@ def api_live_stream():
     client_id = _live_stream_client_id()
     if str(_args.codec).lower() != "h264":
         abort(503, description="The browser live stream requires H.264")
+    presentation = getattr(_runtime, "presentation", None)
+    if isinstance(presentation, (SourceTimedPresentation, IsolatedSourceTimedPresentation)):
+        after_source_ms = None
+        if "after_source_ms" in request.args:
+            try:
+                after_source_ms = float(request.args["after_source_ms"])
+            except ValueError:
+                abort(400, description="Invalid Live source timestamp")
+            if not math.isfinite(after_source_ms) or after_source_ms <= 0:
+                abort(400, description="Invalid Live source timestamp")
+        try:
+            viewer = presentation.hub.subscribe(
+                client_id, request.args.get("session_id", ""), after_source_ms=after_source_ms,
+            )
+        except ValueError:
+            abort(409, description="The source-clock session changed; reconnect")
+        except RuntimeError:
+            abort(503, description="Source-timed video is not ready")
+        response = Response(presentation.hub.stream(viewer), mimetype="video/mp4", direct_passthrough=True)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Live-Source-Clock"] = "camera_rtcp_sender_report"
+        response.headers["X-Live-Session"] = viewer.session
+        return response
     ffmpeg_executable = bundled_ffmpeg_executable()
     if ffmpeg_executable is None:
         abort(503, description="FFmpeg is unavailable")
@@ -4590,7 +5120,7 @@ def api_live_stream():
             if process.stdout is None:
                 return
             while not stop_reader.is_set():
-                chunk = process.stdout.read(256 * 1024)
+                chunk = process.stdout.read(16 * 1024)
                 if not chunk:
                     break
                 while not stop_reader.is_set():
@@ -4655,9 +5185,27 @@ def api_live_frame():
         "true",
         "yes",
     )
+    if metadata_only and request.args.get("timeline_only") == "1":
+        timeline = getattr(_recorder, "timeline", None)
+        if timeline is not None:
+            try:
+                cursor = max(0, int(request.args.get("timeline_after", 0)))
+            except ValueError:
+                return jsonify(error="timeline_after must be an integer"), 400
+            return jsonify(
+                timeline=timeline.since(cursor, request.args.get("timeline_session", "")),
+                plc={"connected": bool(_plc.snapshot().get("connected"))},
+            )
     data = _processor.snapshot(include_images=not metadata_only)
     latest_item = _buffer.latest()
     if metadata_only:
+        try:
+            timeline_after = max(0, int(request.args.get("timeline_after", 0)))
+        except ValueError:
+            return jsonify(error="timeline_after must be an integer"), 400
+        timeline = getattr(_recorder, "timeline", None)
+        if timeline is not None:
+            data["timeline"] = timeline.since(timeline_after, request.args.get("timeline_session", ""))
         measurement_result = _processor.live_measurement_snapshot()
         if measurement_result is None:
             result = data.get("result")

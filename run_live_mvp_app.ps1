@@ -8,8 +8,12 @@ param(
     [string]$Device = "auto",
     [string]$CameraIp = "10.14.115.241",
     [ValidateRange(1, 1000000)]
-    [int]$MaxEvents = 1000,
-    [string]$ListenAddress
+    [int]$MaxEvents = 10000,
+    [ValidateSet("copy", "nvenc", "nvenc-source-time")]
+    [string]$PresentationMode = "nvenc-source-time",
+    [string]$ListenAddress,
+    [ValidateSet("udp", "tcp")]
+    [string]$SourceRtspTransport = "tcp"
 )
 
 $ErrorActionPreference = "Stop"
@@ -150,6 +154,7 @@ if (Test-Path -LiteralPath (Join-Path $outputDir "media_gateway\mediamtx.exe")) 
 }
 & $pythonExe $scriptPath `
   --source rtsp `
+  --source-rtsp-transport $SourceRtspTransport `
   --camera-ip $CameraIp `
   --codec h264 `
   --camera-resolution 2880x2160 `
@@ -161,8 +166,10 @@ if (Test-Path -LiteralPath (Join-Path $outputDir "media_gateway\mediamtx.exe")) 
   --conf $Confidence `
   --capture-fps 30 `
   --live-stream-fps 30 `
+  --live-presentation-mode $PresentationMode `
+  --live-presentation-bitrate-mbps 12 `
   --buffer-seconds 3 `
-  --buffer-max-frames 60 `
+  --buffer-max-frames 90 `
   --record-seconds 8 `
   --record-fps 10 `
   --video-encoder nvenc `

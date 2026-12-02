@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -117,6 +121,23 @@ class SpatialScaleMapTests(unittest.TestCase):
 
         self.assertAlmostEqual(spatial["distance_in"], 10.0)
         self.assertEqual(spatial["source"], "global")
+
+    def test_saving_segments_preserves_the_configured_reference_length(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            path = output / "table_measurement_calibration.json"
+            path.write_text(json.dumps({"reference_offset_in": 477.0625}), encoding="utf-8")
+            with patch.object(vision, "_args", SimpleNamespace(output_dir=output), create=True):
+                response = vision.app.test_client().post(
+                    "/api/measure/save",
+                    json={"segments": self.segments, "reference_y": 100.0, "img_w": 1000, "img_h": 500},
+                )
+                self.assertEqual(response.status_code, 200)
+                saved = vision.load_measurement_calibration()
+            self.assertEqual(saved["reference_offset_in"], 477.0625)
+            self.assertEqual(saved["segments"], self.segments)
+            line = {"line": {"x1": 400.0, "x2": 600.0, "y1": 300.0, "y2": 300.0}}
+            self.assertAlmostEqual(vision.measurement_from_sobel(line, saved, 1000)["measurement_in"], 488.0625)
 
     def test_two_dimensional_map_uses_nearest_sample_outside_hull(self) -> None:
         segments = []

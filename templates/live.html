@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TX2 Live MVP</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/live.css') }}">
-  <script src="{{ url_for('static', filename='js/webrtc_live.js') }}?v=20261130-webrtc" defer></script>
-  <script src="{{ url_for('static', filename='js/live.js') }}?v=20261130-source-time" defer></script>
+  <script src="{{ url_for('static', filename='js/webrtc_live.js') }}?v=20261130-gpu-preview" defer></script>
+  <script src="{{ url_for('static', filename='js/video_source_clock.js') }}?v=20261201-buffer-recovery" defer></script>
+  <script src="{{ url_for('static', filename='js/live.js') }}?v=20261201-buffer-recovery" defer></script>
 </head>
 <body>
   <div class="app">
@@ -32,7 +33,7 @@
             preload="auto"
             aria-label="Live camera"
           ></video>
-          <div id="live-video-state" class="empty stream-state">Connecting to camera...</div>
+          <div id="live-video-state" class="empty stream-state">Connecting to live video...</div>
         </div>
       </section>
 

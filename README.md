@@ -319,8 +319,9 @@ measurement once, then stores:
 - the event, canonical snapshot, and per-piece measurements in SQLite.
 
 It does not open an MP4 writer, create a processed clip, or create a RAW clip.
-An event with no detected pieces is still discarded and does not enter
-History. Retention keeps the 1,000 newest saved events. The launcher accepts
+A valid PLC snapshot with no detected pieces is saved in History with its
+photo and a count of zero. A rejected or corrupt frame still has no photo.
+Retention keeps the 10,000 newest saved events. The launcher accepts
 `-MaxEvents` to override this limit; Python exposes the same setting as
 `--max-clips`, including for snapshot-only events. To restore
 the existing 8-second clip implementation later, remove `--snapshot-only` from
@@ -350,30 +351,31 @@ http://127.0.0.1:8767
 
 The Live MVP provides a light interface with the live camera view and
 measurement diagram. It requests the AXIS stream at its configured
-`2880x2160` resolution. The browser receives a separate 30 FPS fragmented MP4
-whose H.264 packets are copied without decoding or re-encoding. Edge consumes
-the fragments through Media Source Extensions. Browser GPU decoding requires a
+`2880x2160` resolution. The Windows launcher selects the shared, source-timed
+NVDEC/NVENC presentation described below. It requests 30 FPS without duplicating
+frames and serves fragmented MP4 through Media Source Extensions. Actual
+presented FPS must be measured in the browser. Browser GPU decoding requires a
 Windows graphics adapter; CUDA availability in the backend does not establish
 that the browser can use the L40S.
-The camera reader requests the same fixed 30 FPS profile, then NVDEC selects 10
-FPS for the PLC inference buffer. The browser stream therefore does not double
-YOLO/Sobel work or JPEG encoding. Batched fragment appends, playback-rate
+The camera reader retains native compressed packets at the requested 30 FPS,
+with original RTCP source timestamps. Live and PLC measurement share those
+packets; only PLC-selected images run through YOLO/Sobel and JPEG encoding.
+Batched fragment appends, playback-rate
 catch-up, an 8-second playback watchdog, and status hysteresis keep the operator
-view close to real time without leaving a stalled player on screen. Each browser
-session sends a heartbeat; abandoned FFmpeg camera connections are replaced or
-closed after 12 seconds so an old tab cannot exhaust the camera streams.
+view from remaining indefinitely stalled. Each browser session sends a heartbeat;
+the shared publisher disconnects slow or abandoned consumers without blocking
+the camera or creating another encoder.
 The player catches up gradually at up to `1.25x` instead of seeking over visible
 frames, and trims media older than 15 seconds to bound long-running sessions.
-The 30 FPS presentation path remains independent of the 10 FPS PLC measurement
-and recording path.
-The H.264 copy path disables RTSP demux buffering and exports standard MP4
-producer-reference (`prft`) timestamps. FFmpeg uses the camera's RTCP/NTP time
-when available and can fall back to its own clock before the first sender
-report. This metadata supports timing diagnostics without re-encoding video.
+The PLC measurement worker is independent of browser playback. The source-timed
+path exports per-frame MP4 producer references (`prft`) only after validating
+the original camera timestamp through decoding, encoding and muxing. It never
+substitutes encoder or host time for a missing camera reference. Legacy `copy`
+and `nvenc` modes remain available but are not the synchronized default.
 The one-second health poll also uses a compact processor summary instead of
 resending piece and Sobel evidence already supplied by the analysis endpoint.
-YOLO runs through TensorRT on the L40S and processed clips are written through
-an asynchronous NVIDIA NVENC queue. Geometry mode defaults to `auto`, which
+YOLO runs through TensorRT on the L40S. Clip creation is currently disabled;
+the optional clip implementation uses an asynchronous NVENC queue. Geometry mode defaults to `auto`, which
 runs homography and the small per-piece Sobel ROIs through OpenCV CPU. On the
 deployed L40S system this path is faster than transferring full-resolution
 frames through PyTorch CUDA. Use `--geometry-device cuda` only to benchmark the
@@ -400,8 +402,9 @@ Benchmark from 2026-08-24 using a retained `2880x2160` clip, YOLO v3 at
 | Processing throughput | below 10 FPS | 13.28 FPS |
 | End-to-end throughput including MP4 flush | below 10 FPS | 11.12 FPS |
 
-The previous path encoded a full JPEG for every processed frame and wrote H.264
-synchronously. The current path creates JPEG evidence only for the canonical
+The following describes the August clip-processing optimization, not a current
+browser latency benchmark. The previous path encoded a full JPEG for every
+processed frame and wrote H.264 synchronously. The clip path creates JPEG evidence only for the canonical
 PLC measurement frame, gives that frame priority over queued clip work, caches
 frame metadata for overlapping clips, and overlaps NVENC with the next frame's
 analysis. Cached overlays are rebuilt outside the YOLO lock, the cache covers
@@ -414,7 +417,8 @@ fills each retained frame directly instead of copying an intermediate 18.7 MB
 buffer. On the deployed two-vCPU host this reduced the Python process sample
 from 25.9% to 18.0% of total CPU.
 Clip NVENC uses its low-latency `p1/ll` preset. Snapshot-only production leaves
-that clip encoder disabled, and the browser stream copies camera H.264 directly.
+that clip encoder disabled; the separate Live presentation uses the shared
+source-timed GPU producer described below.
 `/api/live/status` exposes the selected encoder, cache hit/miss counts, and the
 latest per-stage durations.
 
@@ -426,10 +430,10 @@ real events spent 287-722 ms synchronizing small ROIs after TensorRT, while the
 same OpenCV Sobel stage normally used 3-8 ms. The deployed default uses OpenCV
 CPU for homography and Sobel because the full-resolution PyTorch transfers also
 increased homography latency. TensorRT inference and NVDEC remain on the L40S.
-NVDEC still downloads BGR frames to host memory for the PLC ring buffer, so
-this is not a zero-CPU pipeline. Keeping decoded surfaces entirely on the GPU
-requires a CUDA-native decoder/buffer integration rather than the current
-FFmpeg raw-video pipe.
+The November source-timed implementation retains compressed packets, keeps Live
+surfaces on the GPU and downloads only the PLC-selected image for processing.
+CPU geometry, browser decoding and transport still consume CPU; this is not a
+zero-CPU pipeline.
 
 TensorRT validation on 2026-08-27 used eight current `2880x2160` camera frames
 after the saved homography. The dynamic FP16 engine matched the PyTorch count
@@ -446,20 +450,31 @@ P1388-LE stream profile was changed to 30 FPS and validated on 2026-08-27 at
 effective FPS).
 
 The automatic per-piece measurements for a retained event come from the camera
-frame immediately preceding the PLC signal. The recorder freezes that frame
-while accepting the PLC edge, before starting the asynchronous YOLO task, so a
-busy inference queue cannot replace it with a different frame. The same frame
+frame immediately preceding the OPC sample's original `SourceTimestamp`.
+The recorder waits for camera source time to cross that target and freezes the
+selected native PTS before YOLO, so inference cannot replace it with another
+frame. Missing/bad timing is rejected, not measured using receipt time. The same frame
 is embedded in the saved evidence JPEG with a green perimeter. The Live UI does
 not replace the continuous video with that JPEG. It marks the uninterrupted
-video with a green perimeter as soon as the browser receives a new PLC event,
-then updates the diagram as soon as a new measurement result is available.
+video with a green perimeter only when the actual selected source frame is
+presented. The diagram follows that event's position on the video timeline,
+then updates when its result arrives.
 The deployed launcher uses `--measurement-delay-seconds 0` and
-`--pre-trigger-seconds 0`. There is no additional presentation delay based on
-the browser's media buffer. The green perimeter indicates event receipt; it
-does not establish synchronization with the camera exposure time. The saved
-frame is selected by its application receive timestamp, so decoder or transport
-buffering can still cause a discrepancy with the physical cut. The video is
-never paused, replaced, or seeked for a PLC event.
+`--pre-trigger-seconds 0`. No manual seconds offset is added to either clock.
+The green perimeter establishes source-frame identity, not zero display
+latency or independent verification of exposure against physical cutting. If
+the browser skips the selected frame, it does not paint another frame green.
+The video is never paused, replaced, or seeked for a PLC event.
+
+For new cuts, the event ID is derived from the OPC endpoint, node, edge and
+normalized source timestamp, not the polling receipt time or watchdog. A replay
+does not create a second job for a known cut. Historical IDs are unchanged.
+`measurement_frame_offset_ms` for source-matched snapshots is camera UTC minus
+OPC source UTC; `plc_delivery_latency_ms` is measured separately. The scheduled
+launcher reserves up to 90 compressed frame entries (about three seconds at
+30 FPS), with no presentation delay added. Outside the decoded cache, the
+recorder replays the retained H.264 references and accepts only the exact
+noncorrupt hardware-decoded PTS from the selected camera session.
 
 `/api/live/frame?metadata=1` exposes `preview_frame_utc` and
 `preview_frame_age_ms`. The PLC payload exposes `delivery_latency_ms`, while
@@ -467,9 +482,11 @@ each completed result includes `plc_event_key`, `plc_delivery_latency_ms`, and
 `measurement_frame_offset_ms`. These fields distinguish OPC delivery, camera
 alignment, processing time, and browser presentation when diagnosing timing.
 
-The database reconciler also verifies retained sidecar event IDs against the
-active database. A sidecar marked as synced is imported again if its database
-row is missing, keeping History aligned with the retained events.
+At startup, the database reconciler verifies retained sidecar event IDs
+against the active database, including previously synced rows that are now
+missing. During operation it retries only paths with failed writes or imports.
+Use the explicit import tool or restart the service to discover legacy files
+added outside the running app.
 
 The deployed `outputs/table_measurement_calibration.json` currently contains no
 `exclusion_zones`. The filtering and overlay support are active in code, but
@@ -486,12 +503,19 @@ http://127.0.0.1:8767/history
 Each new history entry contains PLC event metadata, the per-piece measurements,
 and only the canonical PLC-signal evidence image with a green perimeter. New
 snapshot-only events have no video player or `Raw clip` action. Historical MP4
-events remain readable. The app retains the 1,000 most recent events and removes
+events remain readable. The app retains the 10,000 most recent events and removes
 their sidecar and evidence assets automatically when they expire. History loads
 100 entries at a time; select `Load older events` to browse the rest. Pagination
 uses the event ID and creation timestamp together so identical timestamps and
 new incoming events do not skip or repeat entries. Existing events deleted by
 the previous retention policy are not restored by increasing the limit.
+An absent sidecar never authorizes deleting a SQLite row. Retention expires
+only events beyond the configured limit, preserves unreadable evidence, and
+stages the sidecar before deleting the database row. A staged expiration is
+recoverable after a restart. The recorder indexes sidecar dates and event IDs
+once and then checks only the files that are due to expire. See
+[the V2 architecture review](docs/LIVE_MVP_V2_ARCHITECTURE.md) for the remaining
+process separation and latency validation.
 
 A live input check on 2026-11-30 compared an independent 50 ms OPC UA
 subscription with the application's event reads. All three new `MeasureLength`
@@ -518,9 +542,10 @@ python tools\validate_plc_video_sync.py --url http://10.14.6.84:8767 --seconds 1
 Reports and screenshots are written under `outputs/diagnostics/`. A report with
 no new matched PLC events does not establish synchronization. Producer time is
 not an independent measurement of sensor exposure or the physical cutting
-instant. The saved measurement frame currently carries application receive time.
+instant. Current source-timed measurements preserve camera and OPC source UTC
+as well as their separate receipt times.
 
-A 2026-11-30 local browser test observed a green indicator 108 ms after the app
+Before source-timed deployment, a 2026-11-30 local browser test observed a green indicator 108 ms after the app
 read a new PLC signal while the displayed camera frame was 2.4 seconds older
 than the signal. The test browser used Microsoft Basic Render Driver with
 software video decoding on a two-logical-processor RDP host. The L40S was in TCC
@@ -549,7 +574,7 @@ records without it remain `Not verified`. No old event or calibration is rewritt
 cut: `physical_cut_verified` remains false until an independent line test is done.
 There is no claim of zero physical latency or zero clock uncertainty.
 
-The optional shared WebRTC relay preserves camera absolute timestamps and
+In copy mode, the optional shared WebRTC relay preserves camera absolute timestamps and
 forwards H264 without per-viewer YOLO, decoding or re-encoding. Python owns relay
 lifecycle and proxies WHEP signaling on the existing app port. Install the pinned,
 checksum-verified relay with `python tools/install_live_gateway.py`; enable it
@@ -557,7 +582,8 @@ with `--live-webrtc`. Compare `/?transport=webrtc` against `/?transport=mp4` wit
 `python tools/validate_live_transports.py --transport webrtc --seconds 60`.
 The normal Live remains MP4 until the experimental path is verified faster.
 When capture and Live use the same camera URL, both share the relay's single
-upstream connection. No idle frame decoding or vision inference is required.
+upstream connection. The measurement reader buffers compressed packets without
+idle frame decoding or vision inference; GPU preview mode adds its own shared decoder.
 WebRTC uses port 8189 UDP/TCP in addition to HTTP signaling; remote intranet/VPN
 access to that media port still requires firewall approval/testing. Its signaling
 and RTSP listeners bind only to localhost. Camera credentials are passed in the
@@ -581,12 +607,168 @@ the operator confirmed the line was stopped. In the initial RDP browser tests,
 WebRTC was slower than MP4 and exposed neither `captureTime` nor
 `estimatedPlayoutTimestamp`; source-timed green marking is unavailable in that
 browser configuration. Do not claim it is fixed from transport negotiation alone.
-The same three-target diagnostic through the deployed local RTSP relay matched
+The same three-target diagnostic through the earlier local RTSP relay matched
 by -14.339, -32.150 and -3.571 ms, including hardware decoding, model inference
-and image saving in an isolated temporary History. The default MP4 presentation
-also leaves the perimeter unmarked because it does not expose a verified source
+and image saving in an isolated temporary History. That legacy MP4 presentation
+left the perimeter unmarked because it did not expose a verified source
 clock to the player. The receipt-time PLC text remains active; this is a known
-presentation limitation, not a claim that the video and PLC are synchronized.
+presentation limitation. The newer source-timed mode below replaces that default.
+
+### GPU Presentation and Timestamp Validation
+
+The Windows launcher now selects `-PresentationMode nvenc-source-time`. The
+equivalent Python option is `--live-presentation-mode nvenc-source-time` with
+`--snapshot-only` and camera-source measurement synchronization. Python's CLI
+default remains `copy`. The timestamped mode requires native H264 camera packets.
+
+Production uses `live_isolated_presentation.py` to send compressed packets
+and their original timestamps from the sole AXIS connection to an isolated
+GPU preview process. A stalled preview is restarted independently from PLC,
+camera capture and History. The one-slot preview queue replaces old decoded
+frames when NVENC falls behind; the original camera buffer is unaffected.
+NVENC starts on a viewer request and stops when all requests expire or
+disconnect. Resolution
+remains 2880x2160; the requested 30 FPS is not enforced by frame duplication.
+NVENC uses 12 Mbps CBR, `p1/ull`, no B-frames/lookahead and a one-frame VBV.
+This lossy presentation copy never replaces the measurement source image or
+creates a History video. In production, measurements decode the exact selected
+frame from its retained camera GOP on demand; no GPU surface crosses the process
+boundary. The recorder reports `exact_gop_replay` counts. In-process diagnostic
+mode can still reuse up to four decoded surfaces. Numeric results are
+published before drawing JPEG evidence; a cut without pieces draws no image.
+
+The original camera PTS must match the decoded frame. Its camera UTC survives
+media-PTS rebasing, NVENC output matching and MP4 `tfdt` validation.
+`live_video_timing.py` packetizes the native FFmpeg muxer's output and adds one
+precise camera-origin PRFT reference to each fragment. It does not replace the
+H264 engine or MP4 muxer. Missing/mismatched source references close that stream
+session; encoder wall clock is never passed off as camera time. Clock-generation
+changes restart the decoder/encoder session and disconnect old players.
+
+This mode bypasses MediaMTX and per-viewer FFmpeg processes. All viewers receive
+the same fragments through bounded queues; a slow viewer cannot stall the
+encoder or PLC worker. An open HTTP stream keeps the encoder in demand even
+when browser timers are throttled. Only pending warm-up requests expire after
+15 seconds. `live_stream.presentation.viewer_disconnects` separates full queues,
+encoder resets, and closed or replaced HTTP streams; `warmup_expirations` counts
+pending requests that never attached. `/api/live/presentation/config?client_id=...` supplies actual SPS MIME,
+readiness and a stream session ID. A stale session receives HTTP 409; a pending
+encoder receives HTTP 503 and can start on that request. `/api/health`
+distinguishes healthy idle NVENC from a broken decoder. The browser polls
+only the event timeline during source-timed playback. It caps catch-up at
+1.05x and returns to 1x when frames are dropped.
+
+Waitress uses a 256 KiB output high-water mark so a stalled viewer cannot
+hide many seconds of video in the HTTP queue. The browser compares displayed
+camera UTC with the latest published camera UTC, without using the client
+wall clock for catch-up. Sustained lag triggers a rate-limited reconnect
+whose first keyframe must be at or after the last presented source time.
+NVDEC may skip obsolete preview work only at a newer keyframe in the same
+camera epoch, reusing its decoder without restarting NVENC. A different camera
+epoch still resets the preview; `last_encoder_restart` retains the last error.
+The measurement packet buffer is unchanged. Snapshot GOP
+replays are serialized and time out without selecting a different image.
+`camera.rtsp_ingress` exposes pre-filter packet counts and gaps for each
+RTSP connection, including why packets were not queued.
+The Windows launcher uses TCP for the timestamped H.264 camera input, and the
+production entry point rejects UDP. UDP loss was observed to damage pictures
+without a corruption flag; UDP remains available in standalone diagnostics.
+Capture discards marked corrupt packets
+and waits for a clean keyframe. A timestamped snapshot with the observed
+repeated-scanline artifact is rejected before inference, without selecting a
+different frame. The browser transport and clock/tolerance are unchanged.
+`camera.rtsp_recovery` shows first
+keyframe and source-clock readiness; `camera.last_rtsp_disconnect` shows
+the last failure and reconnect delay.
+Legacy `nvenc` uses `live_presentation.py` and the RTSP relay, reports its camera
+clock as unverified, and is retained only as an explicit rollback option.
+
+`static/js/video_source_clock.js` maps each actually presented media PTS to its
+camera UTC. The incremental PLC timeline supplies selection and result revisions
+without resending JPEGs. The green starts only on the selected frame, and the
+diagram cannot show a future event before the video reaches it. Skipped selected
+frames are counted, not marked on a different image. The player may position
+once on startup, but never seeks backward or substitutes a History image for a
+PLC signal. Recurring catch-up adjusts playback rate, not frame identity.
+
+Windows requests a 1 ms process timer resolution while the shared producer is
+running, balanced by `timeEndPeriod` on exit. This reduced measured native
+decoder/encoder wait costs; it does not change UTC, NTP or either device clock.
+No GPU driver, RDP policy or Windows restart is part of this deployment.
+Use `tools/restart_live_mvp.ps1` for managed restarts, and refresh existing tabs
+with Ctrl+F5 to load the timestamp-aware player.
+
+Early 27-28 callback-FPS smoke tests on 2026-11-30 were superseded: a longer test
+found several seconds of relay backlog and more than 1000 duplicated CFR frames.
+Do not interpret those early reports as unique camera-frame FPS or sync proof.
+Direct camera demux measured 30.21 packets/sec with a median source age of 155 ms,
+while the old relay reached 8-10 seconds of age. The measurement reader now
+bypasses that relay and reconnects if source age exceeds three seconds, rather
+than continuing to process stale data. No time offset was added to conceal lag.
+
+`MeasureLength` and `VisionWD` are read in one OPC UA request per polling cycle;
+cut detection no longer waits for a watchdog change. Original `SourceTimestamp`,
+status and common receive timestamps are retained. Bad-quality samples cannot
+create a false rising edge on recovery. In `VisionSystem`, only those two nodes
+were exposed; no separate physical-cut execution timestamp was found there.
+
+The enforced calculation contract is: a Good OPC sample, an aware/recent source
+timestamp, and a camera-source frame at or before that timestamp within 100 ms.
+Otherwise History records a synchronization rejection without a measurement.
+This bounds the stored timestamps, not actual exposure against physical cutting.
+
+Real cuts were observed on 2026-11-30. Initial accepted measurements matched OPC
+source UTC by -21.893, -8.795 and -2.524 ms
+(`real_cut_sync_20261130_215511.json`). After timestamped presentation deployment,
+the audit at 22:38 UTC found 18 new real events: 12 accepted source-time matches
+at -14.251 to -34.402 ms, and six synchronization rejections. Five rejected events
+had no frame inside the unchanged 100 ms window; one OPC sample failed the
+250 ms receipt-age check. They remain in History without images or measurements.
+These discontinuities are unresolved, not a passing claim for every cut.
+
+The 80-second browser report `live_mp4_20261130_223231.json` mapped camera UTC for
+100% of sampled presented frames. Three observed green indicators matched their
+selected measurement frames exactly in the protocol comparison (0.0 ms reported
+identity error). Of six new signals during that browser run, two were rejected,
+three produced an exact green, and one successful measurement had no observed
+green. Browser frame omission is therefore still a limitation. Actual display
+throughput was 18.20 callbacks/sec, median source age 1396 ms and maximum 2181 ms
+after warmup. The earlier timestamped run had 15.88 callbacks/sec and 1747 ms
+median age. This is improvement, not zero-delay or fully verified fluency.
+Both browser benchmarks ran with software decoding in the available RDP session;
+the requested direct-console session had no logged-in user and was not tested.
+An additional 45-second run overlapping the full test suite
+(`live_mp4_20261130_224356.json`) degraded to 10.22 callbacks/sec, 1805 ms median
+and 6647 ms maximum source age, with camera/presentation reconnections. It saw
+no new PLC signal and is a failed concurrent-load test, not another real-cut
+validation. After the test browser closed, camera/source clock, presentation,
+PLC, database and processor health returned to `ok` at 22:44 UTC. The two-vCPU
+software-browser deployment is not certified for uninterrupted low-latency
+display under that load.
+At 22:48 UTC the cumulative post-restart count was 36 signals: 26 saved snapshots
+and 10 timing rejections. A ten-second backend-only recovery check advanced 285
+camera frames and 274 output frames without another presentation restart.
+Camera, source clock, PLC, presentation, database and processor were healthy;
+overall health was still `degraded` because the recorder retained the latest
+timing-rejection warning (`frame_clock_recovery_20261130.json`). This does not
+clear the rejected events or establish browser fluency.
+
+A separate 24-second direct-camera packet probe measured 30.54 packets/sec,
+155 ms median source age, maximum 50.012 ms native/source frame spacing and no
+clock-generation jump (`camera_packets_20261130_223842.json`). That limited
+observation does not explain or clear the intermittent production rejections.
+`validate_live_transports.py` records presented FPS, per-frame camera age, actual
+green identity and rejected events. `validate_plc_video_sync.py` refuses an
+unverified transcoded clock and rejects non-camera PRFT references.
+
+The pre-deployment backup contains 272 events under
+`outputs/diagnostics/frame_clock_backup_20261130_221347Z`. The 22:38 UTC audit
+found all 272 original event rows unchanged, 319 total events, unchanged hashes
+for homography/calibration/ROI and SQLite `quick_check=ok`
+(`frame_clock_data_audit_20261130.json`). Retention remains 1000; clips remain
+disabled. Tests: 183 discovered, 182 passed, one PostgreSQL integration test
+skipped because no test DSN was configured. No physical-cut timestamp or clock
+uncertainty was independently established by these software tests.
 
 The read-only Windows check is:
 

@@ -347,9 +347,13 @@ class LiveVisionPipelineTests(unittest.TestCase):
                 "mvp_original_overlay_for_pieces",
                 return_value={"reference_line": None, "piece_fronts": []},
             ),
+            patch.object(live, "draw_original_overlay") as draw,
         ):
-            result = processor._process(item)
+            result = processor._process(item, render_overlay=False)
 
+        draw.assert_not_called()
+        self.assertTrue(result["_overlay_deferred"])
+        self.assertIs(result["_recording_frame"]["frame"], frame)
         predict.assert_called_once()
         predict_kwargs = predict.call_args.kwargs
         self.assertEqual(predict_kwargs["exclusion_zones"], zones)
@@ -457,7 +461,7 @@ class LiveVisionPipelineTests(unittest.TestCase):
         release_first = threading.Event()
         processed_order: list[int] = []
 
-        def analyze(item, *, include_evidence_images=False):
+        def analyze(item, *, include_evidence_images=False, render_overlay=True):
             index = int(item["index"])
             processed_order.append(index)
             if index == 1:

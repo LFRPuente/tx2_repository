@@ -14,9 +14,22 @@ let liveStreamGeneration = 0;
 let liveStreamAbortController = null;
 let liveMediaSource = null;
 let liveObjectUrl = "";
+let liveInitialPositioned = false;
+let liveStreamRequested = false;
 let webRtcPlayer = null;
 let webRtcFailed = false;
 let videoSourceUtcMs = null;
+let liveSourceClock = null;
+let sourceTimedMode = null;
+let plcConnection = false;
+let diagramEventVersion = "";
+let timedSignalVersion = "";
+let lastPlaybackCheckAt = -Infinity;
+let lastDroppedFrameAt = -Infinity;
+let lastDroppedFrameCount = 0;
+const sourceEventTimeline = window.Tx2EventTimeline ? new window.Tx2EventTimeline()
+  : { session: "", version: 0, ingest() {}, atFrame() { return { event: null, highlight: false }; } };
+const liveRecovery = window.Tx2LiveRecovery ? new window.Tx2LiveRecovery() : null;
 const videoPlcEvents = [];
 const liveClientId = window.crypto?.randomUUID?.()
   || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -26,11 +39,9 @@ const PLC_SIGNAL_HIGHLIGHT_MS = 4000;
 const MEASUREMENT_HIGHLIGHT_MS = 900;
 const LIVE_TARGET_LATENCY_SECONDS = 0.35;
 const LIVE_SOFT_LATENCY_SECONDS = 0.7;
-const LIVE_HARD_LATENCY_SECONDS = 1.5;
+const LIVE_CATCHUP_RATE = 1.05;
 const LIVE_STALL_TIMEOUT_MS = 8000;
 const LIVE_STARTUP_TIMEOUT_MS = 15000;
-const LIVE_APPEND_BYTES = 512 * 1024;
-const LIVE_MIME_TYPE = 'video/mp4; codecs="avc1.640033"';
 
 function setPill(element, text, tone) {
   element.textContent = text;
@@ -136,6 +147,33 @@ function plcTriggerKey(plc, trigger) {
 }
 
 function updateMeasurementHighlight() {
+  if (sourceTimedMode === true) {
+    const state = sourceEventTimeline.atFrame(videoSourceUtcMs);
+    const fresh = Number.isFinite(videoSourceUtcMs) && Date.now() - videoSourceUtcMs <= 3000;
+    byId("original-stage").classList.toggle("measurement-taken", fresh && state.highlight);
+    liveVideo.dataset.skippedPlcMarkers = String(sourceEventTimeline.skippedMarkers);
+    if (state.event && fresh) {
+      const event = state.event;
+      lastPlcTriggerKey = event.event_key;
+      const signalVersion = `${sourceEventTimeline.session}:${event.event_key}:${state.highlight}`;
+      if (plcConnection && signalVersion !== timedSignalVersion) {
+        timedSignalVersion = signalVersion;
+        byId("plc-signal").className = `plc-signal ${state.highlight ? "received" : "seen"}`;
+        byId("plc-signal-text").textContent = `${state.highlight ? "PLC signal received" : "Last PLC Cut Signal"} | ${signalTime(event)}`;
+        byId("plc-signal").title = event.event_source_timestamp || "";
+      }
+      const version = `${sourceEventTimeline.session}:${event.event_key}:${event.version}`;
+      if (version !== diagramEventVersion) {
+        diagramEventVersion = version;
+        if (event.result) updateDiagram(event.result);
+        else {
+          byId("diagram-pieces").innerHTML = "";
+          byId("diagram-summary").textContent = ["pending", "selected"].includes(event.sync_status) ? "Measuring..." : "Measurement unavailable";
+        }
+      }
+    }
+    return;
+  }
   if (liveVideo?.dataset.transport === "webrtc") {
     const matched = Number.isFinite(videoSourceUtcMs)
       && Date.now() - videoSourceUtcMs <= 3000 && videoPlcEvents.some(
@@ -153,6 +191,23 @@ function updatePlcSignal(plc) {
   const signal = byId("plc-signal");
   const text = byId("plc-signal-text");
   const trigger = plc.last_trigger;
+  plcConnection = Boolean(plc.connected);
+  if (sourceTimedMode === null) return;
+  if (sourceTimedMode === true) {
+    if (!plcConnection) {
+      timedSignalVersion = "";
+      signal.className = "plc-signal offline";
+      text.textContent = "PLC disconnected";
+    } else if (!Number.isFinite(videoSourceUtcMs)) {
+      signal.className = "plc-signal";
+      text.textContent = "Waiting for video...";
+    } else if (!lastPlcTriggerKey) {
+      signal.className = "plc-signal";
+      text.textContent = "Waiting for PLC signal";
+    }
+    updateMeasurementHighlight();
+    return;
+  }
 
   if (!plc.connected) {
     plcSignalHighlightUntil = 0;
@@ -201,15 +256,16 @@ async function refreshAnalysis() {
 
   try {
     const response = await fetch(
-      "/api/live/frame?metadata=1",
+      `/api/live/frame?metadata=1&timeline_after=${sourceEventTimeline.version}&timeline_session=${encodeURIComponent(sourceEventTimeline.session)}${sourceTimedMode === true ? "&timeline_only=1" : ""}`,
       { cache: "no-store" },
     );
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "frame error");
 
     const result = data.result;
+    sourceEventTimeline.ingest(data.timeline);
     updatePlcSignal(data.plc || {});
-    if (result && result.frame_index !== lastDiagramFrameIndex) {
+    if (sourceTimedMode === false && result && result.frame_index !== lastDiagramFrameIndex) {
       lastDiagramFrameIndex = result.frame_index;
       updateDiagram(result);
     }
@@ -238,6 +294,13 @@ async function refreshStatus() {
     const database = data.database || {};
     consecutiveStatusFailures = 0;
     updatePlcSignal(data.plc || {});
+    if (liveRecovery && sourceTimedMode && !document.hidden && !streamRetryTimer) {
+      const published = data.live_stream?.presentation?.last_source_ms;
+      if (!resumeTimedPlayback() && !liveVideo.seeking
+        && liveRecovery.shouldRecover(published, videoSourceUtcMs, performance.now())) {
+        if (!resumeTimedPlayback(true)) reconnectLiveVideo();
+      }
+    }
     const healthy = (
       camera.connected
       && processor.ok
@@ -245,6 +308,7 @@ async function refreshStatus() {
       && (!camera.measurement_source_time_required
         || camera.source_clock === "camera_rtcp_sender_report")
       && (!database.enabled || database.ok)
+      && (sourceTimedMode !== true || (Number.isFinite(videoSourceUtcMs) && Date.now() - videoSourceUtcMs <= 1500))
     );
     const label = database.enabled
       ? (healthy ? "live" : "check status")
@@ -268,30 +332,63 @@ const liveVideo = byId("live-video");
 const liveStage = byId("original-stage");
 const liveVideoState = byId("live-video-state");
 
+function resumeTimedPlayback(recoverLag = false) {
+  if (!sourceTimedMode || !liveInitialPositioned || liveVideo.seeking || document.hidden
+    || !liveRecovery || !liveSourceClock
+    || (!recoverLag && Date.now() - lastLiveVideoProgressAt <= 500)) {
+    return false;
+  }
+  const nextTime = recoverLag
+    ? liveSourceClock.recentFrame(liveVideo.buffered, liveVideo.currentTime,
+      liveRecovery.lastShownMs + 750, LIVE_TARGET_LATENCY_SECONDS)
+    : liveRecovery.resumeAfterGap(liveVideo.buffered, liveVideo.currentTime, liveSourceClock);
+  if (nextTime === null) return false;
+  liveRecovery.behindSince = null;
+  liveVideo.currentTime = nextTime;
+  return true;
+}
+
 function keepLiveVideoNearEdge() {
   if (liveVideo.dataset.transport === "webrtc") return;
+  if (resumeTimedPlayback()) return;
   if (!liveVideo.buffered.length || liveVideo.readyState < 2) return;
+  const now = performance.now();
+  if (now - lastPlaybackCheckAt < 500) return;
+  lastPlaybackCheckAt = now;
   const liveEdge = liveVideo.buffered.end(liveVideo.buffered.length - 1);
   const latency = liveEdge - liveVideo.currentTime;
-
-  if (latency > LIVE_HARD_LATENCY_SECONDS) {
-    liveVideo.playbackRate = 1.25;
-  } else if (latency > LIVE_SOFT_LATENCY_SECONDS) {
-    liveVideo.playbackRate = 1.1;
-  } else if (liveVideo.playbackRate !== 1) {
-    liveVideo.playbackRate = 1;
-  }
+  const quality = liveVideo.getVideoPlaybackQuality?.();
+  const dropped = quality?.droppedVideoFrames ?? 0;
+  if (dropped > lastDroppedFrameCount) lastDroppedFrameAt = now;
+  lastDroppedFrameCount = dropped;
+  const rate = quality && now - lastDroppedFrameAt > 3000 && latency > LIVE_SOFT_LATENCY_SECONDS
+    ? LIVE_CATCHUP_RATE : 1;
+  if (liveVideo.playbackRate !== rate) liveVideo.playbackRate = rate;
 }
 
 function stopLiveVideoTransport() {
   if (webRtcPlayer) webRtcPlayer.close();
   webRtcPlayer = null;
   videoSourceUtcMs = null;
+  if (liveRecovery) liveRecovery.behindSince = null;
+  timedSignalVersion = "";
+  lastPlaybackCheckAt = lastDroppedFrameAt = -Infinity;
+  lastDroppedFrameCount = 0;
+  liveVideo.playbackRate = 1;
+  liveSourceClock = null;
+  liveInitialPositioned = false;
   if (liveStreamAbortController) liveStreamAbortController.abort();
   liveStreamAbortController = null;
   liveMediaSource = null;
   if (liveObjectUrl) URL.revokeObjectURL(liveObjectUrl);
   liveObjectUrl = "";
+}
+
+function releaseLiveStream() {
+  liveStreamRequested = false;
+  navigator.sendBeacon(
+    `/api/live/disconnect?client_id=${encodeURIComponent(liveClientId)}`,
+  );
 }
 
 function appendLiveChunk(sourceBuffer, chunk, generation) {
@@ -328,11 +425,11 @@ function appendLiveChunk(sourceBuffer, chunk, generation) {
 async function trimLiveBuffer(sourceBuffer, generation) {
   if (
     generation !== liveStreamGeneration
-    || liveVideo.currentTime < 30
     || !sourceBuffer.buffered.length
   ) return;
-  const removeEnd = liveVideo.currentTime - 15;
-  if (sourceBuffer.buffered.start(0) >= removeEnd) return;
+  const now = liveVideo.currentTime;
+  if (now - sourceBuffer.buffered.start(0) < 30) return;
+  const removeEnd = now - 15;
   await new Promise((resolve, reject) => {
     const cleanup = () => {
       sourceBuffer.removeEventListener("updateend", onUpdateEnd);
@@ -357,14 +454,19 @@ async function trimLiveBuffer(sourceBuffer, generation) {
   });
 }
 
-async function consumeLiveStream(mediaSource, generation) {
-  const sourceBuffer = mediaSource.addSourceBuffer(LIVE_MIME_TYPE);
+async function consumeLiveStream(mediaSource, generation, config) {
+  const sourceBuffer = mediaSource.addSourceBuffer(config.mime_type);
   const controller = new AbortController();
   liveStreamAbortController = controller;
+  const clock = config.source_clock_verified ? new window.Tx2SourceClock() : null;
+  liveSourceClock = clock;
+  liveVideo.dataset.sourceClockSession = config.session_id || "";
+  const afterSource = clock && Number.isFinite(liveRecovery?.lastShownMs)
+    ? `&after_source_ms=${encodeURIComponent(liveRecovery.lastShownMs)}` : "";
   const response = await fetch(
     `/api/live/stream.mp4?generation=${generation}&client_id=${
       encodeURIComponent(liveClientId)
-    }`,
+    }&session_id=${encodeURIComponent(config.session_id || "")}${afterSource}`,
     { cache: "no-store", signal: controller.signal },
   );
   if (!response.ok || !response.body) {
@@ -374,13 +476,17 @@ async function consumeLiveStream(mediaSource, generation) {
   const reader = response.body.getReader();
   let pendingChunks = [];
   let pendingBytes = 0;
+  let lastAppendAt = performance.now();
+  const bufferingStarted = lastAppendAt;
   while (generation === liveStreamGeneration) {
     const { done, value } = await reader.read();
     if (done) throw new Error("The live stream ended.");
     if (!value?.byteLength) continue;
+    if (clock) clock.feed(value);
     pendingChunks.push(value);
     pendingBytes += value.byteLength;
-    if (pendingBytes < LIVE_APPEND_BYTES) continue;
+    if (pendingBytes < config.append_bytes
+      && performance.now() - lastAppendAt < 50) continue;
 
     const appendData = new Uint8Array(pendingBytes);
     let offset = 0;
@@ -391,11 +497,36 @@ async function consumeLiveStream(mediaSource, generation) {
     pendingChunks = [];
     pendingBytes = 0;
     await appendLiveChunk(sourceBuffer, appendData, generation);
+    lastAppendAt = performance.now();
     await trimLiveBuffer(sourceBuffer, generation);
     if (generation !== liveStreamGeneration) return;
+    if (sourceTimedMode && !liveInitialPositioned) {
+      if (!liveVideo.buffered.length) continue;
+      const start = liveVideo.buffered.start(liveVideo.buffered.length - 1);
+      const end = liveVideo.buffered.end(liveVideo.buffered.length - 1);
+      if (end - start < LIVE_TARGET_LATENCY_SECONDS
+        && lastAppendAt - bufferingStarted < 650) continue;
+      liveInitialPositioned = true;
+      const position = Math.max(start, end - LIVE_TARGET_LATENCY_SECONDS);
+      if (position > liveVideo.currentTime) liveVideo.currentTime = position;
+    }
     keepLiveVideoNearEdge();
-    liveVideo.play().catch(() => {});
+    if (liveVideo.paused) liveVideo.play().catch(() => {});
   }
+}
+
+async function waitForLiveConfig(generation) {
+  const deadline = performance.now() + LIVE_STARTUP_TIMEOUT_MS - 1000;
+  const url = `/api/live/presentation/config?client_id=${encodeURIComponent(liveClientId)}`;
+  while (generation === liveStreamGeneration) {
+    const response = await fetch(url, { cache: "no-store" });
+    if (response.ok) return response.json();
+    if (response.status !== 503 || performance.now() >= deadline) {
+      throw new Error(`Presentation returned HTTP ${response.status}.`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  return null;
 }
 
 async function startLiveVideo() {
@@ -404,7 +535,7 @@ async function startLiveVideo() {
   stopLiveVideoTransport();
   liveVideo.dataset.streamError = "";
   liveStage.classList.remove("stream-ready");
-  liveVideoState.textContent = "Connecting to camera...";
+  liveVideoState.textContent = "Connecting to live video...";
   lastLiveVideoProgressAt = Date.now();
   lastLiveVideoCurrentTime = -1;
 
@@ -432,8 +563,34 @@ async function startLiveVideo() {
     webRtcFailed = true;
   }
   liveVideo.dataset.transport = "mp4";
+  liveStreamRequested = true;
 
-  if (!window.MediaSource || !MediaSource.isTypeSupported(LIVE_MIME_TYPE)) {
+  let config;
+  try {
+    config = await waitForLiveConfig(generation);
+  } catch (error) {
+    if (generation !== liveStreamGeneration) return;
+    liveVideo.dataset.streamError = String(error?.message || error);
+    reconnectLiveVideo();
+    return;
+  }
+  if (!config || generation !== liveStreamGeneration) return;
+  if (config.source_clock_verified && !window.Tx2SourceClock) {
+    releaseLiveStream();
+    liveVideoState.textContent = "Reload the Live page to load source-timed playback.";
+    liveVideo.dataset.streamError = liveVideoState.textContent;
+    return;
+  }
+  if (config.source_clock_verified && sourceTimedMode !== true) lastPlcTriggerKey = null;
+  sourceTimedMode = config.source_clock_verified === true;
+  liveVideo.dataset.sourceClockVerified = String(sourceTimedMode);
+  if (!window.MediaSource || !MediaSource.isTypeSupported(config.mime_type)) {
+    if (sourceTimedMode) {
+      releaseLiveStream();
+      liveVideoState.textContent = "Source-timed playback is not supported in this browser.";
+      liveVideo.dataset.streamError = liveVideoState.textContent;
+      return;
+    }
     liveVideo.src = `/api/live/stream.mp4?fallback=${Date.now()}&client_id=${
       encodeURIComponent(liveClientId)
     }`;
@@ -448,7 +605,7 @@ async function startLiveVideo() {
   liveVideo.src = liveObjectUrl;
   mediaSource.addEventListener("sourceopen", () => {
     if (generation !== liveStreamGeneration) return;
-    consumeLiveStream(mediaSource, generation).catch((error) => {
+    consumeLiveStream(mediaSource, generation, config).catch((error) => {
       if (error?.name !== "AbortError" && generation === liveStreamGeneration) {
         liveVideo.dataset.streamError = String(error?.message || error);
         reconnectLiveVideo();
@@ -462,7 +619,7 @@ function reconnectLiveVideo() {
   if (streamRetryTimer !== null) return;
   streamRetryTimer = setTimeout(() => {
     streamRetryTimer = null;
-    liveVideoState.textContent = "Reconnecting...";
+    liveVideoState.textContent = "Reconnecting to live video...";
     startLiveVideo();
     streamRetryDelayMs = Math.min(streamRetryDelayMs * 2, 8000);
   }, streamRetryDelayMs);
@@ -491,6 +648,7 @@ function monitorLiveVideo() {
   if (
     !document.hidden
     && progressAge > timeout
+    && !resumeTimedPlayback()
   ) {
     if (liveVideo.dataset.transport === "webrtc") webRtcFailed = true;
     reconnectLiveVideo();
@@ -508,7 +666,15 @@ liveVideo.addEventListener("playing", () => {
 });
 liveVideo.addEventListener("timeupdate", noteLiveVideoProgress);
 if (liveVideo.requestVideoFrameCallback) {
-  const framePresented = () => {
+  const framePresented = (_now, metadata) => {
+    if (sourceTimedMode && liveSourceClock) {
+      const sourceMs = liveSourceClock.frameTime(metadata.mediaTime);
+      videoSourceUtcMs = !liveRecovery || liveRecovery.shown(sourceMs) ? sourceMs : null;
+      liveVideo.dataset.presentedMediaTime = String(metadata.mediaTime);
+      liveVideo.dataset.sourceUtcMs = videoSourceUtcMs === null ? "" : String(videoSourceUtcMs);
+      liveVideo.dataset.sourceAgeMs = videoSourceUtcMs === null ? "" : (Date.now() - videoSourceUtcMs).toFixed(3);
+      updateMeasurementHighlight();
+    }
     noteLiveVideoProgress(true);
     liveVideo.requestVideoFrameCallback(framePresented);
   };
@@ -523,12 +689,11 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("pagehide", () => {
   stopLiveVideoTransport();
-  navigator.sendBeacon(
-    `/api/live/disconnect?client_id=${encodeURIComponent(liveClientId)}`,
-  );
+  releaseLiveStream();
 });
 
 function sendLiveHeartbeat() {
+  if (!liveStreamRequested) return;
   fetch(
     `/api/live/heartbeat?client_id=${encodeURIComponent(liveClientId)}`,
     { method: "POST", cache: "no-store", keepalive: true },

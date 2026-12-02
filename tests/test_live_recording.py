@@ -8,7 +8,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -29,11 +29,13 @@ from live_mvp_app import (
     mark_measurement_evidence_snapshot,
     measurement_evidence_snapshots,
     measurement_marker_active,
+    parse_args,
     plc_status_with_signal_state,
     read_clip_sidecar,
     write_json_atomic,
 )
 from tools.plc_triggered_video_recorder import edge_matches
+from tx2_sqlite_database import SQLiteDatabaseRepository
 
 LIVE_TEMPLATE = (REPO_ROOT / "templates" / "live.html").read_text(encoding="utf-8")
 LIVE_SCRIPT = (REPO_ROOT / "static" / "js" / "live.js").read_text(encoding="utf-8")
@@ -172,6 +174,39 @@ class FakeDatabase:
 
 
 class DatabaseReconcilerTests(unittest.TestCase):
+    def test_pending_sidecar_retries_without_scanning_the_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "event.json"
+            database = Mock(backend_name="sqlite")
+            args = SimpleNamespace(output_dir=Path(temp_dir))
+            with patch("live_mvp_app.build_vision_configuration", return_value={}):
+                reconciler = DatabaseReconciler(args, database)
+            reconciler.enqueue(path)
+            reconciler.enqueue(path)
+            with (
+                patch("live_mvp_app.clip_sidecars") as scan,
+                patch.object(reconciler, "_sync_pending_sidecar", side_effect=[OSError(), 1]) as sync,
+            ):
+                reconciler.retry_pending()
+                self.assertEqual(reconciler.snapshot()["pending"], 1)
+                reconciler.retry_pending()
+                self.assertEqual(reconciler.snapshot()["pending"], 0)
+                self.assertEqual(sync.call_count, 2)
+                scan.assert_not_called()
+
+    def test_reconcile_never_deletes_history_for_missing_or_empty_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            database = Mock(backend_name="sqlite")
+            database.all_measurement_event_ids.return_value = {"retained-event"}
+            with patch("live_mvp_app.build_vision_configuration", return_value={}):
+                reconciler = DatabaseReconciler(SimpleNamespace(output_dir=root), database)
+            reconciler.sync_once()
+            self.assertIn("unavailable", reconciler.snapshot()["last_error"])
+            (root / "live_plc_clips").mkdir()
+            reconciler.sync_once()
+            database.delete_measurement_event.assert_not_called()
+
     def test_synced_sidecar_missing_from_database_is_restored(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir)
@@ -200,6 +235,9 @@ class DatabaseReconcilerTests(unittest.TestCase):
 
                 def all_measurement_event_ids(self) -> set[str]:
                     return self.event_ids.copy()
+
+                def get_measurement_event(self, event_id: str):
+                    return {"id": event_id} if event_id in self.event_ids else None
 
                 def sync_sidecar(self, path: Path, _output_dir: Path) -> str:
                     data = json.loads(path.read_text(encoding="utf-8"))
@@ -248,7 +286,7 @@ class FrameBufferTests(unittest.TestCase):
 
         self.assertEqual(
             buffer.stats(),
-            {"count": 8, "first_index": 12, "last_index": 19},
+            {"count": 8, "first_index": 12, "last_index": 19, "source_verified_count": 0},
         )
 
     def test_frames_between_returns_the_pretrigger_window(self) -> None:
@@ -497,7 +535,13 @@ class PlcEdgeTests(unittest.TestCase):
         self.assertNotIn('addEventListener("stalled", reconnectLiveVideo)', LIVE_SCRIPT)
         self.assertIn("consecutiveStatusFailures", LIVE_SCRIPT)
         self.assertNotIn('setPill(byId("top-state"), "frame error"', LIVE_SCRIPT)
-        self.assertNotIn("liveVideo.currentTime =", LIVE_SCRIPT)
+        self.assertEqual(LIVE_SCRIPT.count("liveVideo.currentTime ="), 2)
+        self.assertIn("sourceTimedMode && !liveInitialPositioned", LIVE_SCRIPT)
+        resume = LIVE_SCRIPT.split("function resumeTimedPlayback", 1)[1].split("function keepLiveVideoNearEdge", 1)[0]
+        self.assertIn("liveRecovery.resumeAfterGap", resume)
+        self.assertIn("liveVideo.currentTime = nextTime", resume)
+        plc_handler = LIVE_SCRIPT.split("function updatePlcSignal", 1)[1].split("async function refreshAnalysis", 1)[0]
+        self.assertNotIn("liveVideo.currentTime =", plc_handler)
         self.assertIn("trimLiveBuffer", LIVE_SCRIPT)
         self.assertIn("/api/live/frame?metadata=1", LIVE_SCRIPT)
         self.assertNotIn('src="/api/live/stream.mp4"', LIVE_TEMPLATE)
@@ -699,7 +743,7 @@ class ClipRecorderTests(unittest.TestCase):
             self.assertEqual(data["measurement_snapshot_frame_index"], 40)
             self.assertEqual(data["first_frame_utc"], "plc-frame")
 
-    def test_snapshot_only_discards_event_when_no_piece_is_detected(self) -> None:
+    def test_snapshot_only_saves_evidence_when_no_piece_is_detected(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir)
             args = SimpleNamespace(
@@ -714,10 +758,18 @@ class ClipRecorderTests(unittest.TestCase):
                 watchdog_node="ns=2;s=VisionWD",
                 source="rtsp",
                 camera_ip="camera",
+                model=output_dir / "best.pt",
+                conf=0.1,
+                imgsz=960,
             )
+            args.model.write_bytes(b"model")
+            for name in ("homography_selection.json", "table_measurement_calibration.json"):
+                (output_dir / name).write_text("{}", encoding="utf-8")
+            database = SQLiteDatabaseRepository(output_dir / "history.sqlite3")
+            database.open()
             buffer = FrameBuffer(maxlen=8)
             processor = FakeOverlayProcessor(buffer, detects_piece=False)
-            recorder = ClipRecorder(args, buffer, processor)
+            recorder = ClipRecorder(args, buffer, processor, database)
             frame_monotonic = time.perf_counter()
             buffer.append(
                 {
@@ -738,9 +790,24 @@ class ClipRecorderTests(unittest.TestCase):
             while recorder.snapshot()["recording"] and time.perf_counter() < deadline:
                 time.sleep(0.01)
 
-            self.assertEqual(list(output_dir.rglob("*.json")), [])
-            self.assertEqual(list(output_dir.rglob("*.jpg")), [])
-            self.assertEqual(recorder.snapshot()["discarded_clip_count"], 1)
+            clips = output_dir / "live_plc_clips"
+            sidecars = list(clips.rglob("*.json"))
+            images = list(clips.rglob("*.jpg"))
+            self.assertEqual(len(sidecars), 1)
+            self.assertEqual(len(images), 1)
+            self.assertEqual(list(clips.rglob("*.mp4")), [])
+            data = json.loads(sidecars[0].read_text(encoding="utf-8"))
+            self.assertEqual(data["stop_reason"], "no_piece_detected")
+            self.assertEqual(data["db_sync_status"], "synced")
+            saved = database.get_measurement_event(data["event_id"])
+            self.assertEqual(saved["detected_piece_count"], 0)
+            self.assertEqual(saved["pieces"], [])
+            self.assertTrue(saved["snapshots"][0]["is_canonical"])
+            self.assertTrue(any(asset["asset_type"] == "original_overlay" for asset in saved["assets"]))
+            photo = cv2.imread(str(images[0]))
+            self.assertIsNotNone(photo)
+            self.assertGreater(float(photo[:8, :, 1].mean()), 80.0)
+            self.assertEqual(recorder.snapshot()["discarded_clip_count"], 0)
 
     def test_snapshot_only_discards_a_stale_camera_frame_without_health_error(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -879,7 +946,7 @@ class ClipRecorderTests(unittest.TestCase):
                 ),
             )
 
-    def test_retention_removes_corrupt_sidecar_and_inferred_artifacts(self) -> None:
+    def test_retention_preserves_corrupt_sidecar_and_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir)
             clip_dir = output_dir / "live_plc_clips" / "2026-07-29"
@@ -905,12 +972,47 @@ class ClipRecorderTests(unittest.TestCase):
             recorder._enforce_retention()
 
             self.assertTrue(newest_sidecar.exists())
-            self.assertFalse(expired_sidecar.exists())
-            self.assertFalse(expired_video.exists())
-            self.assertFalse(expired_raw_video.exists())
-            self.assertFalse(expired_analysis.exists())
+            self.assertTrue(expired_sidecar.exists())
+            self.assertTrue(expired_video.exists())
+            self.assertTrue(expired_raw_video.exists())
+            self.assertTrue(expired_analysis.exists())
             self.assertEqual(database.deleted_event_ids, [])
-            self.assertEqual(recorder.error, "")
+            self.assertIn("Retention suspended", recorder.retention_error)
+
+    def test_retention_preserves_artifacts_on_database_failure_and_uses_saved_time(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            clips = root / "live_plc_clips"
+            clips.mkdir()
+            (clips / "new.json").write_text(
+                '{"event_id":"new","saved_at":"2026-11-30T02:00:00+00:00"}'
+            )
+            old_image_dir = clips / "old_analysis"
+            old_image_dir.mkdir()
+            old_sidecar = clips / "old.json"
+            old_sidecar.write_text(json.dumps({
+                "event_id": "old", "saved_at": "2026-11-30T01:00:00+00:00",
+                "analysis_dir": str(old_image_dir),
+            }))
+            database = Mock()
+            database.delete_measurement_event.side_effect = OSError("disk unavailable")
+            recorder = ClipRecorder(
+                SimpleNamespace(output_dir=root, max_clips=1), FrameBuffer(8),
+                database=database,
+            )
+            recorder._enforce_retention()
+            database.delete_measurement_event.assert_called_once_with("old")
+            self.assertTrue(old_sidecar.is_file())
+            self.assertTrue(old_image_dir.is_dir())
+            self.assertIn("Could not expire", recorder.retention_error)
+
+            database.delete_measurement_event.side_effect = None
+            retiring = old_sidecar.with_suffix(".json.expiring")
+            old_sidecar.rename(retiring)
+            recorder.recover_interrupted_retention()
+            self.assertFalse(retiring.exists())
+            self.assertFalse(old_image_dir.exists())
+            self.assertTrue((clips / "new.json").exists())
 
     def test_retention_keeps_more_than_one_hundred_snapshot_events(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -949,6 +1051,71 @@ class ClipRecorderTests(unittest.TestCase):
             recorder._enforce_retention()
             self.assertEqual(len(list(clip_dir.glob("*.json"))), 3)
             self.assertEqual(set(database.deleted_event_ids), {"snapshot-0", "snapshot-1"})
+
+    def test_retention_at_ten_thousand_only_reads_the_expiring_event(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            clips = output_dir / "live_plc_clips"
+            clips.mkdir()
+            analysis = clips / "old_analysis"
+            analysis.mkdir()
+            (analysis / "evidence.jpg").write_bytes(b"image")
+            old = clips / "old.json"
+            old.write_text(json.dumps({
+                "event_id": "old", "saved_at": "2026-11-30T01:00:00+00:00",
+                "analysis_dir": str(analysis),
+            }), encoding="utf-8")
+            default_limit = parse_args([]).max_clips
+            self.assertEqual(default_limit, 10_000)
+            database = FakeDatabase()
+            recorder = ClipRecorder(
+                SimpleNamespace(output_dir=output_dir, max_clips=default_limit),
+                FrameBuffer(8), database=database,
+            )
+            recorder._enforce_retention()
+            oldest = recorder.retention_catalog[old][0]
+            recorder.retention_catalog.update({
+                clips / f"prior_{i}.json": (oldest + i, f"prior-{i}")
+                for i in range(1, default_limit)
+            })
+            new = clips / "new.json"
+            sidecar = {"event_id": "new", "saved_at": "2026-12-01T01:00:00+00:00"}
+            new.write_text(json.dumps(sidecar), encoding="utf-8")
+            with (
+                patch("live_mvp_app.clip_sidecars", side_effect=AssertionError("rescanned History")),
+                patch.object(recorder, "_read_retention_sidecar", wraps=recorder._read_retention_sidecar) as read,
+            ):
+                recorder._enforce_retention(new, sidecar)
+
+            read.assert_called_once_with(old)
+            self.assertEqual(database.deleted_event_ids, ["old"])
+            self.assertEqual(len(recorder.retention_catalog), default_limit)
+            self.assertFalse(old.exists())
+            self.assertFalse(analysis.exists())
+            self.assertTrue(new.exists())
+
+    def test_retention_does_not_delete_database_row_when_indexed_sidecar_disappears(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            clips = output_dir / "live_plc_clips"
+            clips.mkdir()
+            database = FakeDatabase()
+            recorder = ClipRecorder(
+                SimpleNamespace(output_dir=output_dir, max_clips=1), FrameBuffer(8),
+                database=database,
+            )
+            old = clips / "old.json"
+            old.write_text('{"event_id":"old","saved_at":"2026-11-30T01:00:00+00:00"}', encoding="utf-8")
+            recorder._enforce_retention()
+            old.unlink()
+            new = clips / "new.json"
+            sidecar = {"event_id": "new", "saved_at": "2026-11-30T02:00:00+00:00"}
+            new.write_text(json.dumps(sidecar), encoding="utf-8")
+
+            recorder._enforce_retention(new, sidecar)
+
+            self.assertEqual(database.deleted_event_ids, [])
+            self.assertEqual(set(recorder.retention_catalog), {new})
 
     def test_configuration_snapshot_refreshes_after_calibration_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

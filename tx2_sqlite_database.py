@@ -462,10 +462,13 @@ class SQLiteDatabaseRepository:
                 f"Could not delete retained SQLite measurement event: {exc}"
             ) from exc
 
-    def sync_sidecar(self, sidecar_path: Path, output_dir: Path) -> str:
+    def sync_sidecar(
+        self, sidecar_path: Path, output_dir: Path, *, data: dict[str, Any] | None = None
+    ) -> str:
         sidecar_path = sidecar_path.resolve()
         output_dir = output_dir.resolve()
-        data = load_json_file(sidecar_path)
+        if data is None:
+            data = load_json_file(sidecar_path)
         configuration = data.get("vision_configuration")
         if not isinstance(configuration, dict):
             raise ValueError(
