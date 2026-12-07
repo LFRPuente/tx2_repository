@@ -13,6 +13,8 @@ Base revisada en `main` · `50c483066fb874c58caa80597baf541a5760444a`. Antes de 
 
 ## Online · ruta `/`
 
+![Vista Online con la cámara y las mediciones del corte](tx2-ui-references/online.png)
+
 | Zona | Presentación | Datos |
 | --- | --- | --- |
 | Izquierda · Cutting station | Tarjeta de cámara de solo lectura, video completo, sin recorte ni deformación. Deja visibles el estado de conexión y el perímetro de medición existente. | El mismo reproductor `#live-video` dentro de `#original-stage` con el estado `#live-video-state`. |
@@ -22,6 +24,8 @@ Base revisada en `main` · `50c483066fb874c58caa80597baf541a5760444a`. Antes de 
 Coloca el resumen y la tabla en el punto que ya actualiza el resultado visible. Los rótulos y estilos pueden derivarse de las maquetas. La ilustración animada de barras del prototipo es un recurso del demo. Usa el video que entrega TX2 y conserva la proporción y el área de medición visibles.
 
 ## History · rutas `/history` y `/history/<id>`
+
+![Vista History con filtros, tabla de cortes y desglose por pieza](tx2-ui-references/history.png)
 
 - Presenta «All cuts» con una fila por evento guardado. La fila muestra hora del PLC, conteo de piezas detectadas y válidas y estado existente del evento. El resumen superior puede mostrar eventos cargados y conteos que se puedan calcular a partir de esas filas. Identifica el alcance del resumen.
 - Al abrir una fila, muestra su detalle con piezas, evidencia canónica, estado de sincronización y correcciones del operador. Una región expandible o un panel de detalle contiguo son compatibles con la referencia. El enlace directo por ID sigue abriendo ese evento aunque quede fuera de la primera página.
