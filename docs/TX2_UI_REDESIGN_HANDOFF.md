@@ -1,6 +1,6 @@
 # Encargo de rediseño de NuLen – Texas 2
 
-Este documento guía el trabajo del agente en el servidor TX2. Las referencias de diseño son las dos capturas Vercel de Online e History, las maquetas PAG 1 y PAG 2 y el prototipo Next.js de la carpeta «5. Application CODE». Esta síntesis incluye las decisiones visuales necesarias para trabajar desde el repositorio.
+Este documento guía el trabajo del agente en el servidor TX2. Las referencias de diseño son las dos capturas Vercel de Online e History, las maquetas PAG 1 y PAG 2 y el prototipo Next.js de la carpeta «5. Application CODE». El [prototipo React en Next.js](tx2-ui-references/react/README.md) acompaña a las capturas de ambas vistas.
 
 Base revisada en `main` · `50c483066fb874c58caa80597baf541a5760444a`. Antes de implementar, comprueba qué commit corre en el servidor y coteja sus rutas y puntos de integración con el [contrato de datos y sincronización](TX2_UI_DATA_SYNC_CONTRACT.md).
 
